@@ -121,7 +121,8 @@ def exercise_proof(mmr, path, change="a.txt:1"):
                  "Expected: value from the spec Actual: stale value Proof: test test_read failed with stale value")
         if cols[3] == "accepted":
             accepted = True
-            note += " Guard: test_empty still returns an empty value"
+            note += (" Risk: the new default could replace empty input Guard: test_empty passed empty value"
+                     " Distinct: independent input in this fixture")
         else:
             note += " Reason: deferred at the round limit"
         lines[index] = "\t".join(cols[:-1] + [note])
@@ -129,7 +130,7 @@ def exercise_proof(mmr, path, change="a.txt:1"):
     if accepted:
         code, out = mmr("prove")
         check(code == 0, "record reproduction at the reviewed commit: " + out)
-        path.write_text("\n".join(line + (" After: pass test_read and test_empty" if "\taccepted\t" in line else "")
+        path.write_text("\n".join(line + (" After: pass test_read Recheck: test_empty passed empty value" if "\taccepted\t" in line else "")
                                   for line in lines) + "\n")
 
 
@@ -773,7 +774,7 @@ def sweep_tests(tmp, env, intent):
                                    + "terra\tP0\tsrc/deep/f.txt:4\taccepted\tLate P0\tf.txt: Fix 4\n")
 
     code, out = mmr("close", "--tests", "make test")
-    check(code == 1 and "This P1 is late" in out, "a late P1 isn't fixed in Final")
+    check(code == 1 and "This P1 is late" in out, "a late P1 isn't fixed in Final: " + out)
     code, out = mmr("ages")
     check("seen-in-full late\tsrc/deep/f.txt:5\tLate one\tlate P1: List it as open" in out
           and "late P0: Fix it" in out, "ages tells which Final rows are late before the fix")
@@ -1462,7 +1463,8 @@ def real_bug_tests(tmp, env, intent):
     row = "terra\tP1\tsrc/a.txt:1\taccepted\tLost value\t"
     path = "Path: src/b.txt:1 user imports a label Change: src/a.txt:1 new default "
     outcome = "Expected: keep the original Actual: replaced "
-    proof = "Proof: test test_keep failed with replaced label Guard: a new label still imports"
+    proof = ("Proof: test test_keep failed with replaced label Risk: skipping all imports would lose new labels "
+             "Guard: new import passed a new label still imports")
     note = path + outcome + proof
     def set_row(text, status="accepted"):
         triage.write_text(HEADER + row.replace("accepted", status) + text + "\n")
@@ -1496,7 +1498,7 @@ def real_bug_tests(tmp, env, intent):
     for bad in [" After: failed adjacent case", " After: pass"]:
         set_row(note + bad)
         check(mmr("close", "--tests", "make test")[0] == 1, "no passing result or missing detail")
-    after = " After: pass test_keep and new import"
+    after = " After: pass test_keep Recheck: new import passed imported label"
     set_row(note.replace("test_keep", "test_something_else") + after)
     check(mmr("close", "--tests", "make test")[0] == 1, "proof is bound to this fix")
     set_row(note + after)

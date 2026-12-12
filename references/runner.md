@@ -20,8 +20,22 @@ If `status` requests `mmr resume-source`, wait for active reviewers and run it b
 
 1. Use the printed isolated path for reviewer reads, the failing run, all fixes, guards and the full suite. Check that the failure occurs there. Reject a failure seen only in the owner's checkout. If required dependencies are unavailable, report a complete trace when possible and record any inspection gap. Never copy excluded overrides to make a test fail.
 2. Write the round ledger as usual. For accepted cases run `mmr prove --source "<isolated path>"` before product edits. Declare new or edited tests in that copy with `--test-file`. Leave the isolated HEAD unchanged.
-3. After the fix and guard pass, append `After: pass` with actual results. Stage only the intended paths in the isolated copy. Review its staged diff and run `mmr patch`. Inspect `verified.patch` and run the printed `transfer` command once, adding `--trailer "<line>"` for any required attribution. This checks the candidate tree in a temporary index, applies it at the original repository root, checks the staged and working paths and makes one path-only WIP commit. Never use a saved Git command from an older run. Stop on any disagreement or hook error.
+3. After the fix and guard pass, append `After: pass` and `Recheck:` with actual results and run `mmr verify`. Stage only the intended paths in the isolated copy. Review its staged diff and run `mmr patch`. Inspect `verified.patch` and run the printed `transfer` command once, adding `--trailer "<line>"` for any required attribution. This checks the candidate tree in a temporary index, applies it at the original repository root, checks the staged and working paths and makes one path-only WIP commit. Never use a saved Git command from an older run. Stop on any disagreement or hook error.
 4. Use `mmr close --tests "<commands>"` normally. It compares the committed tree with the verified staged tree and advances the isolated checkout for subsequent checks. If there is no accepted fix, leave both checkouts unchanged and skip the transfer. For a resumed round inspect `proof.json`, `transfer.json` if present, both indexes and original HEAD before acting. Never apply a patch twice.
+
+## Case links
+
+Compare the supported action, failure and cause with the current cases printed by `barrier`. Use the latest ID even if the file moved. Only one row per current case in a round. Merge reviewer names. For another trigger on the same line, give `Distinct: <different action or result>`. Never use this to relabel a failed fix.
+
+| Situation | What to record in the note |
+| --- | --- |
+| A reviewer repeats a pending issue | Keep the original issue open once. If the reply adds material evidence, write the complete updated case with `Updates: R1-6` and its existing status. Otherwise account for the repeat using a dash-severity row referring to that ID. |
+| A prior pending issue now has a safe, reproduced fix | Use `accepted` and `Resolves: R1-6`. Only this field permits multiple comma-separated IDs. Reproduce and recheck every linked case. |
+| The fix is incomplete or breaks the same behavior | Use `accepted` and `Corrects: R1-1` once. Run the earlier reproduction, its guards and the new failure. Carry the results forward. Stop if they conflict again. |
+| A verified rollback is the only safe option | Reproduce the new regression, then use `accepted` with `Withdraws: R1-4 Reason: <why the original is blocked>` before editing. Reverse only your own affected change. Verify the regression is gone, recheck the original problem, retain the test and report the remaining limit. This records a rollback and blocks the original automatically. Never add a second blocked row for it. |
+| The same accepted case is failing again and no safe edit is possible | Use `blocked` with `Updates: R2-1`, the new reproduction and the conflict under `Reason:`. This removes the earlier success from current results. For a different issue with no run, record a separate trace. |
+
+Use exactly one relationship per row. A rejection cannot retire a case. A rollback or recurring conflict ends edits to that case for the run. Keep the skipped or failed tests visible. Never claim they passed or silently weaken a test. Report each unresolved outcome once and use the append-only audit for the sequence of attempts.
 
 ## Recovery
 

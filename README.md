@@ -3,7 +3,7 @@
 A Claude Code skill that reviews a Git branch with independent GPT and Claude reviewers. Each finding must show how a supported action reaches a changed line and produces a wrong result. Only the Claude session running the review edits code.
 
 - **Report with a trace.** A complete path from a user action to a wrong outcome can establish a regression even when you cannot run the affected environment.
-- **Fix after reproduction.** Claude needs a failing test or an observed failure on the reviewed code. It checks a related working case before editing and reruns both cases afterward.
+- **Fix after reproduction.** Claude needs a failing test or an observed failure on the reviewed code. It predicts what the proposed edit could break, runs a check of that working case and verifies the same check after editing. A rejected claim can suggest an important test.
 - **Stop when fixes conflict.** If a correction breaks a working case, Claude gets one targeted follow-up within the remaining rounds. A recurring conflict stays open in the report.
 
 This skill can run alongside [multimodel-review](https://github.com/dknchris/multimodel-review). They have separate commands, reviewer agents and review histories.
@@ -84,7 +84,11 @@ If your project has constraints that reviewers need, mention a file such as `doc
 
 The default limit is ten review rounds. Each phase ends early when there are no new fixes. If a reviewer missed part of the change, the report flags incomplete coverage. Run the command again to resume an interrupted review.
 
-The final report separates verified fixes, trace-only findings, blocked cases and remaining decisions. Review records stay under `~/.claude/multimodel-review-proof/`. The reviewer summary shows overlap and unique findings. Counts never determine whether a claim qualifies.
+The final report separates observed failures from consequences inferred from code. Current case IDs link repeated findings and corrections. A verified rollback puts the original problem back on the blocked list and removes the attempted fix from the success count. Each attempt remains in the audit under `~/.claude/multimodel-review-proof/`.
+
+For example, a search fix that clears results on disconnect must also preserve search after reconnecting. Claude checks that stale results disappear and that a valid result can be found again. Before running tests it checks for setup or teardown that could change real accounts. When isolation is unavailable it records a coverage limit.
+
+The reviewer summary shows overlap and unique findings. Counts never determine whether a claim qualifies. Existing run histories remain readable. Reviews started with older versions retain their original evidence requirements and historical counts.
 
 ![Sample reviewer summary comparing Astra, Terra and Opus across seven rounds.](assets/summary.png)
 

@@ -17,8 +17,9 @@ GOOD = "import sys, defaults\nprint(', '.join(sys.argv[1:defaults.limit+1]))\n"
 BAD = GOOD.replace("defaults.limit+1", "2")
 CASE = ("Path: labels.py:1 user selects two labels Change: labels.py:2 bound truncates selection "
         "Expected: a, b per CLI guide Actual: a ")
-BEFORE = "Proof: run python3 labels.py a b observed only a Guard: python3 labels.py a prints a"
-AFTER = " After: pass both labels and single label"
+BEFORE = ("Proof: run python3 labels.py a b observed only a Risk: changing bounds can drop a single label "
+          "Guard: single label passed prints a")
+AFTER = " After: pass both labels Recheck: single label passed prints a"
 TESTS = "python3 labels.py a b && python3 labels.py a"
 
 
@@ -254,7 +255,7 @@ class ReviewSafety(unittest.TestCase):
         self.reply("[P1] view.py:3 Full report shown in preview")
         note = ("Path: view.py:2 launch --preview Change: view.py:3 prints full report "
                 "Expected: Summary Actual: Full Proof: run python3 view.py --preview observed Full "
-                "Guard: python3 view.py prints Full")
+                "Risk: default mode could change Guard: python3 view.py passed prints Full")
         self.row(note, loc="view.py:3")
         def pair(cwd):
             return [self.call(sys.executable, "view.py", *opts, cwd=cwd) for opts in (["--preview"], [])]
@@ -263,7 +264,7 @@ class ReviewSafety(unittest.TestCase):
         self.put("view.py", good, self.source)
         self.put("expected.out", "Summary  \nFull  \n", self.source)
         self.git("add", "view.py", "expected.out", cwd=self.source)
-        self.row(note + " After: pass preview Summary and normal Full", loc="view.py:3")
+        self.row(note + " After: pass preview Summary Recheck: python3 view.py passed prints Full", loc="view.py:3")
         self.assertEqual(pair(self.source), ["Summary", "Full"])
         self.transfer(self.mmr("patch"))
         self.assertEqual(pair(self.repo), ["Summary", "Full"])
@@ -474,7 +475,7 @@ class ReviewSafety(unittest.TestCase):
         self.reply("[P0] viewer:1 Documented launch fails")
         note = ("Path: README.md:1 user launches ./viewer Change: mode@viewer loses execute permission "
                 "Expected: OK Actual: Permission denied Proof: run ./viewer observed Permission denied "
-                "Guard: sh viewer still prints OK")
+                "Risk: the interpreter path could break Guard: sh viewer passed prints OK")
         for ref in ("mode@README.md", "mode@absent", "viewer:1", "mode@../viewer"):
             self.row(note.replace("mode@viewer", ref), loc="viewer:1", sev="P0")
             self.mmr("prove", fails=True)
@@ -484,7 +485,7 @@ class ReviewSafety(unittest.TestCase):
         self.assertEqual(self.call("./viewer"), "OK")
         self.assertEqual(self.call("sh", "viewer"), "OK")
         self.commit("WIP multimodel-review-proof round 1")
-        self.row(note + " After: pass both launch modes", loc="viewer:1", sev="P0")
+        self.row(note + " After: pass both launch modes Recheck: sh viewer passed prints OK", loc="viewer:1", sev="P0")
         self.mmr("close", "--tests", "./viewer && sh viewer")
         self.assertIn("mode@viewer", self.mmr("report"))
 
@@ -572,7 +573,9 @@ class ReviewSafety(unittest.TestCase):
             command = "python3 labels.py " + " ".join(labels)
             note = (f"Path: labels.py:1 user selects {len(labels)} labels Change: labels.py:2 bound drops last "
                     f"Expected: {expected} per guide Actual: {wrong} Proof: run {command} observed {wrong} "
-                    f"Guard: {guard} works")
+                    f"Risk: the bound can break {guard} Guard: {guard} passed correct output")
+            if n == 2:
+                note += " Distinct: four labels instead of two"
             self.row(note)
             self.mmr("prove")
             self.put("labels.py", GOOD if n == 2 else GOOD.replace("defaults.limit", "3"))
@@ -581,12 +584,181 @@ class ReviewSafety(unittest.TestCase):
             self.assertEqual(self.call(sys.executable, "labels.py", "a", "b"), "a, b")
             self.assertEqual(self.call(sys.executable, "labels.py", "a"), "a")
             self.commit(f"WIP multimodel-review-proof round {n}")
-            self.row(note + f" After: pass {expected} and {guard}")
+            self.row(note + f" After: pass {expected} Recheck: {guard} passed correct output")
             self.mmr("close", "--tests", TESTS if n == 1 else command + " && python3 labels.py && " + TESTS)
             self.next()
         prompt = (self.rd / "prompt.md").read_text()
         for term in ["R1-1", "Guard: single label", "R2-1", "Guard: empty input"]:
             self.assertIn(term, prompt)
+
+    def test_specific_guard_and_separate_impact(self):
+        self.put("labels.py", BAD)
+        self.start()
+        self.reply("[P1] labels.py:2 Missing second label")
+        full = CASE + BEFORE + " Inferred: export.py:8 may save the incomplete list"
+        for note in (full.replace("Risk:", "Risk of"), full.replace("passed", "failed"),
+                     full.replace("single label passed prints a", "works"), full + AFTER,
+                     full + " Corrects: R9-1", full + " Withdraws: R9-1 Reason: failed"):
+            self.row(note)
+            self.mmr("prove", fails=True)
+        self.assertFalse((self.rd / "proof.json").exists())
+        self.row(full)
+        self.mmr("prove")
+        self.put("labels.py", GOOD)
+        for bad in (AFTER.split(" Recheck:")[0], AFTER.replace("single label", "unrelated"),
+                    AFTER.replace("passed", "failed"), AFTER.replace("prints a", "todo")):
+            self.row(full + bad)
+            self.mmr("verify", fails=True)
+        self.row(full + AFTER)
+        self.mmr("verify")
+        self.commit("fix both labels")
+        self.row(full.replace("drop a single", "drop the last") + AFTER)
+        self.mmr("close", "--tests", TESTS, fails=True)
+        self.row(full + AFTER)
+        self.mmr("close", "--tests", TESTS)
+        report = self.mmr("report")
+        self.assertIn("Observed", report)
+        self.assertIn("Inferred", report)
+        self.assertIn("may save", report)
+        self.assertIn("single label passed", report)
+
+    def test_withdrawal_and_repeat_are_not_extra_fixes(self):
+        self.put("labels.py", BAD)
+        self.start()
+        self.reply("[P1] labels.py:2 drop b", "[P1] labels.py:2 drop c")
+        trace = ("sonnet\tP1\tlabels.py:2\ttrace\tThird label missing\t" + CASE.replace("a, b per", "a, b, c per")
+                 + "Proof: trace CLI truncates the list Reason: external device unavailable")
+        self.row(CASE + BEFORE)
+        first = (self.rd / "triage.tsv").read_text()
+        self.put("triage.tsv", first + trace + "\n", self.rd)
+        self.mmr("prove")
+        self.put("labels.py", GOOD + "if len(sys.argv)==1: raise SystemExit('empty')\n")
+        self.assertEqual(self.call(sys.executable, "labels.py", "a", "b"), "a, b")
+        self.assertEqual(self.call(sys.executable, "labels.py", "a"), "a")
+        self.commit("fix two but break empty")
+        self.put("triage.tsv", first.rstrip() + AFTER + "\n" + trace + "\n", self.rd)
+        self.mmr("close", "--tests", TESTS)
+        self.next()
+        self.reply("[P1] labels.py:2 empty input now fails", "[P1] labels.py:2 drop c again")
+        self.assertEqual(self.call(sys.executable, "labels.py", fails=True), "empty")
+        note = ("Path: labels.py:1 CLI with no labels Change: labels.py:3 raises on empty input "
+                "Expected: empty output Actual: error Proof: run python3 labels.py observed error empty "
+                "Risk: rollback may drop single input Guard: single label passed prints a "
+                "Withdraws: R1-1 Reason: serving both cases needs a different design")
+        self.row(note)
+        rollback = (self.rd / "triage.tsv").read_text()
+        repeated = trace.replace("Third label missing", "Third label still missing") + " Updates: R1-2\n"
+        for bad in (rollback + trace + "\n", rollback + repeated.replace("R1-2", "R1-1"),
+                    rollback.replace("R1-1", "R1-2") + repeated,
+                    rollback.replace(" Reason: serving", " serving") + repeated,
+                    rollback + repeated + repeated.replace("still", "also")):
+            self.put("triage.tsv", bad, self.rd)
+            self.mmr("prove", fails=True)
+        self.put("triage.tsv", rollback + repeated, self.rd)
+        self.mmr("prove")
+        self.assertIn("## Reproduced and fixed", self.mmr("report"))
+        self.put("labels.py", BAD)
+        self.assertEqual(self.call(sys.executable, "labels.py"), "")
+        self.assertEqual(self.call(sys.executable, "labels.py", "a"), "a")
+        self.assertEqual(self.call(sys.executable, "labels.py", "a", "b"), "a")
+        self.commit("withdraw unsafe change")
+        close = rollback.rstrip() + " After: pass empty input, two labels blocked Recheck: single label passed prints a\n"
+        self.put("triage.tsv", close.replace("Withdraws:", "Corrects:") + repeated, self.rd)
+        self.mmr("close", "--tests", TESTS, fails=True)
+        self.put("triage.tsv", close + repeated, self.rd)
+        self.mmr("close", "--tests", "python3 labels.py && " + TESTS)
+        report = self.mmr("report")
+        self.assertNotIn("## Reproduced and fixed", report)
+        self.assertNotIn("## Fixed in code older", report)
+        self.assertIn("Withdrawn", report)
+        self.assertIn("Third label still missing", report)
+        self.assertNotIn("Third label missing", report)
+        self.assertEqual(len(mmr_tsv(self.run_dir / "findings.tsv")), 4)
+        module = load_module()
+        summary = module.summary_data(self.run_dir, self.state())
+        self.assertIsNone(summary["winner"])
+        self.assertIn("0 findings accepted, 2 listed", summary["note"])
+        self.assertIn("withdrawn", summary["note"])
+        self.next()
+        prompt = (self.rd / "prompt.md").read_text()
+        self.assertIn("Withdrawn", prompt)
+        self.assertIn("Third label still missing", prompt)
+        self.assertNotIn("Third label missing", prompt)
+        self.reply()
+        self.mmr("close")
+        self.docs()
+        self.assertIn("2 unresolved", self.mmr("report"))
+
+    def test_only_one_correction_and_no_guard_amnesia(self):
+        self.put("labels.py", BAD)
+        self.start()
+        for n in (1, 2):
+            self.reply("[P1] labels.py:2 truncated output")
+            note = CASE + BEFORE if n == 1 else (
+                CASE.replace("two labels", "three labels").replace("a, b per", "a, b, c per")
+                .replace("Actual: a ", "Actual: a, b ") +
+                "Proof: run python3 labels.py a b c observed a, b Risk: widening drops pairs "
+                "Guard: pair passed a, b Corrects: R1-1")
+            if n == 2:
+                self.row(note.split(" Corrects:")[0])
+                self.mmr("prove", fails=True)
+            self.row(note)
+            self.mmr("prove")
+            self.put("labels.py", GOOD.replace("defaults.limit", str(n+1)))
+            self.commit("extend output")
+            self.row(note + (AFTER if n == 1 else " After: pass three labels Recheck: pair passed a, b"))
+            self.mmr("close", "--tests", TESTS + " && python3 labels.py a b c")
+            self.next()
+        prompt = (self.rd / "prompt.md").read_text()
+        self.assertIn("Guard: pair", prompt)
+        self.assertIn("Guard: single label", prompt)
+        self.assertIn("1 finding accepted", load_module().summary_data(self.run_dir, self.state())["note"])
+        self.reply("[P1] labels.py:2 truncated output again")
+        for case in ("R1-1", "R2-1"):
+            self.row(CASE + BEFORE + " Corrects: " + case)
+            self.mmr("prove", fails=True)
+        self.row(CASE + BEFORE + " Updates: R2-1 Reason: another reversal would break the guard", "blocked")
+        self.mmr("close")
+        self.assertNotIn("## Reproduced and fixed", self.mmr("report"))
+
+    def test_withdrawn_resolution_reopens_each_original_only_once(self):
+        self.put("labels.py", BAD)
+        self.start()
+        m = load_module()
+        history = self.run_dir / "findings.tsv"
+        def entry(i, status, **extra):
+            return dict(id=i, status=status, reviewers="opus", sev="P1", loc="labels.py:2",
+                        summary="Missing " + i, note=extra.pop("note", "old evidence"), **extra)
+        rows = [entry("R1-1", "trace"), entry("R1-2", "choice"),
+                entry("R2-1", "accepted", resolves="R1-1,R1-2"),
+                entry("R3-1", "accepted", corrects="R2-1"),
+                entry("R4-1", "accepted", withdraws="R3-1", note="Reason: changes unaffected input")]
+        m.write_tsv_rows(history, m.FINDING_COLS, rows)
+        current = m.current_findings(self.run_dir)
+        self.assertEqual([(f["id"], f["status"]) for f in current], [("R1-1", "blocked"), ("R1-2", "blocked")])
+        self.assertEqual(len(mmr_tsv(history)), 5)
+        self.reply("[P1] labels.py:2 R1-1 again")
+        self.row(CASE + BEFORE + " Resolves: R1-1")
+        self.assertIn("blocked", self.mmr("prove", fails=True))
+
+    def test_older_proof_can_finish_under_original_rules(self):
+        self.put("labels.py", BAD)
+        self.start()
+        state = self.state()
+        state.pop("proof_version")
+        self.put("run.json", json.dumps(state), self.run_dir)
+        self.reply("[P1] labels.py:2 missing label")
+        legacy = CASE + "Proof: run python3 labels.py a b observed only a Guard: single label still prints a"
+        self.row(legacy)
+        self.mmr("prove")
+        old = json.loads((self.rd / "proof.json").read_text())
+        old.pop("proof_version")
+        self.put("proof.json", json.dumps(old), self.rd)
+        self.put("labels.py", GOOD)
+        self.commit("complete existing review")
+        self.row(legacy + " After: pass both cases")
+        self.mmr("close", "--tests", TESTS)
+        self.assertIn("single label still prints a", self.mmr("report"))
 
     def test_squash_is_rechecked(self):
         self.put("labels.py", BAD)

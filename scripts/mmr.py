@@ -114,7 +114,8 @@ LISTED = {"choice": "A product decision is needed",
           "blocked": "A safe correction could not be verified",
           "trace": "Proven by code trace only, awaiting reproduction"}
 STATUSES = ("accepted", "rejected", "open", *LISTED)
-FINDING_COLS = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note", "age", "tag", "resolves"]
+LINKS = ("updates", "corrects", "withdraws", "resolves")
+FINDING_COLS = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note", "age", "tag", *LINKS]
 ROUND_COLS = ["round", "phase", "phase_round", "scope", "commit", "fix_commit",
               "clean", "accepted", "rejected", "open", "tests", "known_failures", "listed"]
 # Reviewers are never held to a format. These only count findings, on a best-effort basis.
@@ -218,10 +219,41 @@ def docs_extra_fits(s, n):
 
 
 def current_findings(run):
-    """Keep the audit append-only. Only a verified, closed acceptance retires earlier pending cases."""
-    history = read_tsv(run / "findings.tsv")
-    resolved = {case for f in history if f["status"] == "accepted" for case in f.get("resolves", "").split(",") if case}
-    return [f for f in history if f["id"] not in resolved]
+    """Replay closed rows by explicit ID. Never infer identity from a location or title."""
+    active = {}
+    for row in read_tsv(run / "findings.tsv"):
+        fixed = row["status"] == "accepted"
+        if fixed and row.get("resolves"):
+            # Keep the original cases available if this fix is subsequently withdrawn.
+            row["_resolved"] = [active.pop(key) for key in row["resolves"].split(",") if key in active]
+        prior_id = row.get("withdraws") or row.get("corrects") or row.get("updates")
+        if prior_id:
+            if prior_id not in active:
+                die(f"{row['id']}: {prior_id} is missing from the current history. Inspect findings.tsv.")
+            prior = active.pop(prior_id)
+            if row.get("withdraws") or (not fixed and prior["status"] == "accepted"):
+                if row.get("withdraws") or prior.get("_resolved"):
+                    # The resolution represented these cases. Do not create an additional
+                    # blocked case for the attempt itself or re-open it for another edit.
+                    why = fields(row)["reason"]
+                    action = "Withdrawn" if row.get("withdraws") else "Reopened"
+                    for original in prior.get("_resolved") or [prior]:
+                        active[original["id"]] = dict(original, status="blocked", tag="", _locked=True,
+                            note=f"{action} by {row['id']}. {why} See {prior_id} in findings.tsv for the attempted fix.")
+                    continue
+                row["_locked"] = True
+            elif fixed:
+                row["_resolved"] = prior.get("_resolved", [])
+                row["_previous"] = prior
+            else:
+                row["_locked"] = prior.get("_locked", False)
+            row["reviewers"] = ",".join(dict.fromkeys((prior["reviewers"] + "," + row["reviewers"]).split(",")))
+        active[row["id"]] = row
+    return list(active.values())
+
+
+def rollback_rows(run):
+    return [f for f in read_tsv(run / "findings.tsv") if f.get("withdraws")]
 
 
 def result(run, s):
@@ -1299,7 +1331,7 @@ def cmd_init(a):
         "created_branch": created, "snapshot_commit": snapshot, "left_out": left_out,
         "full_sweeps": min(FULL_SWEEPS, run_caps["code"]),
         "sweep_min_old": SWEEP_MIN_OLD, "codex_sweeps_from": CODEX_SWEEPS_FROM, "final_check": True,
-        "bar": True, "fix_checks": CAPS["code"] - 1,
+        "bar": True, "fix_checks": CAPS["code"] - 1, "proof_version": 2,
         "phase_rounds": {"code": 0, "docs": 0, "final": 0, "evidence": 0},
         "phases": {"code": "pending", "docs": "pending", "final": "pending"},
         "open_round": None, "last_reviewed": None, "stopped": None, "finished": False,
@@ -1566,8 +1598,16 @@ def cmd_next(a):
                "--src-prefix=a/", "--dst-prefix=b/", f"{start}..{head}") + "\n"
     (rd / "diff.patch").write_text(diff)
     findings = current_findings(run)
-    fixes = [f"- {f['id']} {f['loc']}: {f['note']}" for f in findings
-             if f["status"] == "accepted"]
+    fixes = []
+    for f in findings:
+        if f["status"] == "accepted":
+            if "_previous" in f:
+                old = f["_previous"]
+                fixes.append(f"- Original case and guards for {f['id']} ({old['id']}): {old['note']}")
+            fixes.append(f"- {f['id']} {f['loc']}: {f['note']}")
+    for f in rollback_rows(run):
+        fixes.append(f"- Rollback {f['id']}: keep its regression test passing. "
+                     f"The withdrawn fix {f['withdraws']} stays blocked. {f['note']}")
     ledger = [f"- {f['id']} {f['loc']}: {f['note']}" for f in findings if f["status"] == "rejected"]
     ledger += [f"- {f['id']} {f['loc']}: Listed for the owner, not fixed ({f['status']}): {f['summary']}. {f['note']}"
                for f in findings if f["status"] in LISTED]
@@ -2108,6 +2148,12 @@ def cmd_barrier(a):
             for i, limit in enumerate(limits, 1):
                 print(f"Incomplete coverage ({who}/{i}): {limit}")
         print("Barrier passed: triage may start.")
+        if s.get("proof_version", 1) >= 2:
+            print("Before edits, check test isolation and name what the patch could break. "
+                  "Use related rejected paths as guards. Link prior cases by ID.")
+            for f in current_findings(run):
+                state = "blocked for this run" if f.get("_locked") else f["status"]
+                print(f"  {f['id']} {state} {f['loc']} {f['summary']}")
         return
     print("Barrier not passed: edit nothing yet.")
     sys.exit(1)
@@ -2236,12 +2282,14 @@ def review_rows(a):
     return run, s, rd, meta, rows, accepted, rejected, listed, held, aside
 
 
-FIELD = re.compile(r"(?<!\S)(Path|Change|Expected|Actual|Proof|Guard|After|Options|Reason|Resolves):(?=\s|$)", re.I)
+ORIGINAL_FIELDS = "Path|Change|Expected|Actual|Proof|Guard|After|Options|Reason|Resolves"
+LEGACY_FIELD = re.compile(r"(?<!\S)(" + ORIGINAL_FIELDS + r"):(?=\s|$)", re.I)
+FIELD = re.compile(r"(?<!\S)(" + ORIGINAL_FIELDS + r"|Risk|Recheck|Inferred|Updates|Corrects|Withdraws|Distinct):(?=\s|$)", re.I)
 
 
-def fields(row):
+def fields(row, legacy=False):
     """Only the fixer's ledger is structured. Never rerun a reviewer to normalize an answer."""
-    pieces = FIELD.split(row["note"])
+    pieces = (LEGACY_FIELD if legacy else FIELD).split(row["note"])
     out = {}
     for key, value in zip(pieces[1::2], pieces[2::2]):
         key, value = key.lower(), value.strip()
@@ -2296,29 +2344,85 @@ def cite(s, meta, value, *, changed=False):
         "For a removal, use old@path:line in Change:.")
 
 
+def link_case(row, evidence, prior, used, strict):
+    """A case can have at most one successor per round. Link only to closed, current IDs."""
+    loc, status = row["loc"], row["status"]
+    links = [name for name in LINKS if name in evidence]
+    if len(links) > 1 or (links and "distinct" in evidence):
+        die(f"{loc}: Choose one relationship or explain a distinct case.")
+    if not links:
+        if strict and "distinct" not in evidence:
+            for old in prior.values():
+                if old["loc"] != loc or old["status"] == "rejected":
+                    continue
+                if old["status"] == "accepted" and status != "accepted":
+                    continue  # A separate trace or choice need not invalidate a proven fix.
+                die(f"{loc}: Compare with {old['id']}. Link the same case using Updates:, Corrects:, "
+                    "Withdraws: or Resolves:, or give Distinct: <different trigger or outcome>.")
+        return
+    link = links[0]
+    ids = [part.strip() for part in evidence[link].split(",")]
+    if (len(set(ids)) != len(ids) or any(key not in prior or key in used for key in ids)
+            or (link != "resolves" and len(ids) != 1)):
+        die(f"{loc}: {link.title()}: needs an unused current ID from an earlier round. "
+            "Only Resolves: may list multiple IDs.")
+    for key in ids:
+        old = prior[key]
+        pending = old["status"] in LISTED or old["status"] == "open"
+        if status == "accepted" and old.get("_locked"):
+            die(f"{key}: Repeated conflict. Leave this case blocked for the rest of this run.")
+        if link == "resolves":
+            if status != "accepted" or not pending:
+                die(f"{key}: Resolves: needs a pending ID and a verified fix.")
+        elif link == "updates":
+            if status == "accepted" or old["status"] == "rejected":
+                die(f"{key}: Updates: is for an unresolved case. Use Resolves: to fix a pending case.")
+            if not pending and status != "blocked":
+                die(f"{key}: Reopen a failed fix with a reproduced blocked case.")
+            if old["status"] in ("choice", "blocked") and status != old["status"]:
+                die(f"{key}: Keep the outstanding decision or block until a verified resolution.")
+            if row["sev"] > old["sev"]:
+                die(f"{key}: An update cannot silently lower the severity of a pending case.")
+        else:
+            if old["status"] != "accepted" or status != "accepted":
+                die(f"{key}: {link.title()}: requires a verified change to an earlier accepted fix.")
+            if link == "corrects" and old.get("corrects"):
+                die(f"{key}: One correction already attempted. Stop and record the conflict as blocked.")
+            if link == "withdraws" and "reason" not in evidence:
+                die(f"{key}: Give Reason: why the original case is blocked after rollback.")
+    row[link] = ",".join(ids)
+    used.update(ids)
+
+
+def passing_guard(value, loc, field):
+    name, sep, outcome = value.partition(" passed ")
+    if not sep or any(part.strip(" .").casefold() in ("", "?", "-", "none", "todo", "tbd", "n/a", "unknown")
+                      for part in (name, outcome)):
+        die(f"{loc}: Use {field}: <guard name> passed <observed result>.")
+    return name.strip()
+
+
 def check_evidence(s, rd, meta, rows, closing=False):
     """Validate the recorded evidence and bind fixes to this round. The fixer judges the actual behavior."""
     saved = rd / "proof.json"
     record = read_json(saved) if closing and saved.exists() else {}
     approvals = []
-    pending = {f["id"] for f in current_findings(rd.parent.parent)
-               if f["status"] in LISTED or f["status"] == "open"}
+    prior = {f["id"]: f for f in current_findings(rd.parent.parent)}
+    strict = s.get("proof_version", 1) >= 2
+    used = set()
     for row in rows:
         status, loc = row["status"], row["loc"]
         if status == "rejected":
-            if re.search(r"(?i)(?<!\S)Resolves:", row["note"]):
-                die(f"{loc}: Only verified fixes can resolve an earlier finding.")
+            if re.search(r"(?i)(?<!\S)(?:Resolves|Updates|Corrects|Withdraws):", row["note"]):
+                die(f"{loc}: A rejection cannot change an earlier finding.")
             continue
-        f = fields(row)
-        if "resolves" in f:
-            ids = [part.strip() for part in f["resolves"].split(",")]
-            if status != "accepted" or len(set(ids)) != len(ids) or not set(ids) <= pending:
-                die(f"{loc}: Resolves: must name unique pending IDs on an accepted fix, e.g. Resolves: R1-1.")
-            pending.difference_update(ids)
-            row["resolves"] = ",".join(ids)
+        f = fields(row, legacy=bool(record) and "proof_version" not in record and not strict)
+        link_case(row, f, prior, used, strict)
         required = ["path", "change", "expected", "actual", "proof"]
         if status == "accepted":
             required += ["guard"] + (["after"] if closing else [])
+            if strict:
+                required += ["risk"] + (["recheck"] if closing else [])
         elif status == "choice":
             required += ["options"]
         else:
@@ -2331,7 +2435,7 @@ def check_evidence(s, rd, meta, rows, closing=False):
         cite(s, meta, loc)
         cite(s, meta, f["path"])
         cite(s, meta, f["change"], changed=True)
-        if any(re.fullmatch(r".+?:\d+[-\d.]*", f[name]) for name in ("path", "change")):
+        if any(re.fullmatch(r"[^:]+:\d+[-\d.]*", f[name]) for name in ("path", "change")):
             die(f"{loc}: Explain the user action and causal change after their citations.")
         kind, _, detail = f["proof"].partition(" ")
         kind = kind.lower()
@@ -2347,12 +2451,16 @@ def check_evidence(s, rd, meta, rows, closing=False):
             die(f"{loc}: Trace is reserved for a complete path without a reproduction.")
         if status != "accepted":
             continue
-        if not closing and "after" in f:
+        if not closing and ("after" in f or "recheck" in f):
             die(f"{loc}: Add After: only once the fix and guard both pass.")
+        if strict:
+            name = passing_guard(f["guard"], loc, "Guard")
+            if closing and passing_guard(f["recheck"], loc, "Recheck") != name:
+                die(f"{loc}: Recheck the same guard as before the edit: {name}.")
         if closing and not f["after"].lower().startswith("pass "):
             die(f"{loc}: After: pass must name the passing reproduction and adjacent guard.")
         approval = {k: row[k] for k in ("reviewers", "sev", "loc", "summary")}
-        approval["evidence"] = {k: v for k, v in f.items() if k != "after"}
+        approval["evidence"] = {k: v for k, v in f.items() if k not in ("after", "recheck")}
         approvals.append(approval)
         if closing and (record.get("commit") != meta["commit"] or approval not in record.get("approved", [])):
             die(f"{loc}: Missing or changed pre-fix evidence. Run prove at the reviewed commit before fixing. "
@@ -2385,9 +2493,20 @@ def cmd_prove(a):
             "Current changed paths: " + ", ".join(sorted(dirty)))
     approved = check_evidence(s, rd, meta, rows)
     write_json(rd / "proof.json", {"commit": meta["commit"], "recorded": now(), "approved": approved,
+                                   "proof_version": s.get("proof_version", 1),
                                    "source": str(source), "test_files": sorted(dirty)})
     print(f"Recorded {len(approved)} reproduction(s) at {meta['commit'][:12]}. "
-          "Fix only these cases, check each guard, then append After: pass and the results.")
+          "Fix only these cases and check each guard. Append After: pass and the results."
+          + (" Add Recheck: <same guard name> passed <result> and run verify." if s.get("proof_version") else ""))
+
+
+def cmd_verify(a):
+    """Check the post-fix ledger before the commit. Close repeats this check independently."""
+    _, s, rd, meta, rows, accepted, *_ = review_rows(a)
+    if not accepted:
+        die("No accepted fixes to verify. Use close.")
+    check_evidence(s, rd, meta, rows, closing=True)
+    print("Evidence matches. Confirm the actual results and review the diff before committing.")
 
 
 def cmd_close(a):
@@ -2446,7 +2565,7 @@ def cmd_close(a):
     write_json(rd / "coverage.json", gaps)
     write_tsv_rows(run / "findings.tsv", FINDING_COLS, [
         {"id": f"R{n}-{i}", "round": n, "phase": phase, "reviewers": ",".join(row["reviewers"]),
-         "resolves": row.get("resolves", ""),
+         **{key: row.get(key, "") for key in LINKS},
          **{k: row[k] for k in ("sev", "loc", "status", "summary", "note", "age", "tag")}}
         for i, row in enumerate(rows, 1)])
     # A gap changes the verdict. It never buys another round or restarts discovery.
@@ -2792,6 +2911,9 @@ def summary_data(run, s, winner=None):
     aside = sum(f["status"] in LISTED for f in findings)
     note = (f"{s['rounds']} round{'' if s['rounds'] == 1 else 's'}, "
             f"{accepted} finding{'' if accepted == 1 else 's'} accepted" + (f", {aside} listed" if aside else ""))
+    withdrawn = len(rollback_rows(run))
+    if withdrawn:
+        note += f", {withdrawn} withdrawn"
     if coverage_history(run, s):
         note += ", incomplete coverage"
     return {"note": note, "winner": winner, "rows": rows}
@@ -2890,6 +3012,21 @@ def cmd_squash_check(a):
           f'git diff --cached --quiet --ignore-submodules=none {head} -- && git commit')
 
 
+def outcome_note(f):
+    """Do not imply a consequence was reproduced just because it shares a row with a test."""
+    note = f["note"]
+    if f["status"] != "accepted" or not re.search(r"(?i)(?<!\S)Recheck:\s", note):
+        return note
+    evidence = fields(f)
+    observed = evidence["actual"]
+    inferred = evidence.get("inferred")
+    details = [f"{key.title()}: {value}" for key, value in evidence.items() if key not in ("actual", "inferred")]
+    out = f"**Observed before the fix** — {observed}. " + " ".join(details)
+    if inferred:
+        out += f"\n  - **Inferred from code only** — {inferred}"
+    return out
+
+
 def cmd_report(a):
     run, s = load(a.repo)
     stats, findings = reviewer_stats(run, s)
@@ -2909,7 +3046,7 @@ def cmd_report(a):
         out.append(f"| {who} | {st['raised']} | {st['accepted']} | {st['rejected']} | {st['listed']} | "
                    f"{st['unique']} | "
                    f"{st['p01']} | {st['p2']} | {st['clean_rounds']} | {st['avg_minutes']:.1f} |")
-    leader = leader_by_rule(stats)
+    leader = leader_by_rule(stats) if any(st["accepted"] for st in stats.values()) else "none"
     out += ["", f"Leader by rule (accepted unique P0/P1, then accepted, then fewest rejected): {leader}", ""]
     gaps = coverage_history(run, s)
     if gaps:
@@ -2924,20 +3061,25 @@ def cmd_report(a):
     listed = [f for f in held if f.get("tag") == "late" and f["sev"] == "P1"] if s.get("final_check") else []
     held = [f for f in held if f not in listed]
     held = sorted(held, key=lambda f: f["sev"])  # P0 first; the sort keeps the order within a severity.
-    out += ["## Open items", ""] + ([f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in held] or ["None."])
+    if held or not any(f["status"] in LISTED for f in findings):
+        out += ["## Open items", ""] + ([f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in held] or ["None."])
     if listed:
         out += ["", "## Late P1s (listed, not looped on)", ""]
         out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in listed]
     out += listed_lines(findings)
+    withdrawn = rollback_rows(run)
+    if withdrawn:
+        out += ["", "## Withdrawn fixes", ""]
+        out += [f"- {f['withdraws']} withdrawn in {f['id']}. Rollback verified. {outcome_note(f)}" for f in withdrawn]
     fixed = [f for f in findings if f["status"] == "accepted"]
     if fixed:
         out += ["", "## Reproduced and fixed", ""]
-        out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in fixed]
+        out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {outcome_note(f)}" for f in fixed]
     older = [f for f in findings if f["status"] == "accepted" and f["sev"] != "P2"
              and f.get("age") == "before-branch"] if s.get("bar") else []
     if older:
         out += ["", "## Fixed in code older than the branch", ""]
-        out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in older]
+        out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. See the verified case above." for f in older]
     disputed = [f for f in findings if f["status"] == "rejected"
                 and (len(f["reviewers"].split(",")) > 1 or f["sev"] == "P0")]
     out += ["", "## Disputed (rejected, but raised by 2+ reviewers or at P0)", ""]
@@ -3139,6 +3281,7 @@ def main():
     c.add_argument("--source", help="The isolated path where the failure and guard ran, required with exclusions")
     c.add_argument("--test-file", action="append", default=[], help="One changed test path, relative to the repo")
     c.set_defaults(fn=cmd_prove)
+    sub.add_parser("verify", help="Check the recorded reproduction and guard results before committing").set_defaults(fn=cmd_verify)
     c = sub.add_parser("resume-source", help="Prepare a clean source for an older round and retire stale proof")
     c.set_defaults(fn=cmd_resume_source)
     c = sub.add_parser("patch", help="Export a verified staged fix from the isolated source for a path-only commit")
