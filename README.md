@@ -1,0 +1,104 @@
+# multimodel-review-proof
+
+A Claude Code skill that reviews a Git branch with independent GPT and Claude reviewers. Each finding must show how a supported action reaches a changed line and produces a wrong result. Only the Claude session running the review edits code.
+
+- **Report with a trace.** A complete path from a user action to a wrong outcome can establish a regression even when you cannot run the affected environment.
+- **Fix after reproduction.** Claude needs a failing test or an observed failure on the reviewed code. It checks a related working case before editing and reruns both cases afterward.
+- **Stop when fixes conflict.** If a correction breaks a working case, Claude gets one targeted follow-up within the remaining rounds. A recurring conflict stays open in the report.
+
+This skill can run alongside [multimodel-review](https://github.com/dknchris/multimodel-review). They have separate commands, reviewer agents and review histories.
+
+![The picker with Terra at max effort, Astra at xhigh, standard speed and ten available rounds.](assets/picker.png)
+
+*Open the picker with `/multimodel-review-proof pick`. The runner choice appears when Freehand is available.*
+
+## Install
+
+You'll need Claude Code, Git and Python 3.9 or newer. The default GPT reviewers also need the Codex CLI or Freehand CLI with access to the selected models.
+
+```bash
+mkdir -p ~/.claude/skills ~/.claude/agents
+git clone https://github.com/dknchris/multimodel-review-proof.git ~/.claude/skills/multimodel-review-proof
+cp ~/.claude/skills/multimodel-review-proof/agents/multimodel-proof-reviewer.md ~/.claude/agents/
+```
+
+To update a Git installation, pull the skill and refresh the separate reviewer file.
+
+```bash
+git -C ~/.claude/skills/multimodel-review-proof pull --ff-only &&
+  cp ~/.claude/skills/multimodel-review-proof/agents/multimodel-proof-reviewer.md ~/.claude/agents/
+```
+
+## Use
+
+Open Claude Code in the repository you want to review. Check the working tree first. The skill saves included uncommitted changes in a local WIP commit, then reviews the branch from its merge base with the default branch. You can exclude unrelated files before the review starts. Fixes stay in local commits. The skill never pushes them.
+
+| Command | What happens |
+| --- | --- |
+| `/multimodel-review-proof` | Starts with GPT-6.1 Terra at max effort and GPT-6.3 Astra at xhigh |
+| `/multimodel-review-proof pick` | Lets you choose the reviewers, effort, speed, runner and spare rounds |
+| `/multimodel-review-proof astra:xhigh opus runner:codex` | Runs Astra through Codex alongside a fresh Claude Opus reviewer |
+| `/multimodel-review-proof terra:max astra:xhigh spare:3` | Keeps the default panel and allows three spare rounds |
+
+### Reviewers and runners
+
+Write each reviewer as `name[:effort][:fast]`. Effort can be `low`, `medium`, `high`, `xhigh` or `max`. GPT fast mode is opt-in and uses more of your plan.
+
+| Reviewer | Model | Default effort |
+| --- | --- | --- |
+| `terra` | GPT-6.1 Terra | max |
+| `astra` | GPT-6.3 Astra | xhigh |
+| `sol` | GPT-6.2 Sol | max |
+| `luna` | GPT-6 Luna | max |
+| `opus` | Claude Opus 5.5 | xhigh |
+| `fable` | Claude Fable 5.2 | xhigh |
+| `sonnet` | Claude Sonnet 5.5 | xhigh |
+| `haiku` | Claude Haiku 5.5 | xhigh |
+
+**Choose `runner:codex` for a read-only sandbox.** By default the helper prefers Freehand when it is installed and signed in with ChatGPT, and uses Codex otherwise. Freehand reviewers have full access to the computer. They receive read-only instructions, and the helper checks the repository for changes before triage. A Freehand review marks the folder as trusted unless you previously declined trust.
+
+## What qualifies
+
+Suppose a user selects two labels for export and receives only the first. A reviewer must show where the interface permits both labels, which branch change drops one and what the exported file contains. If the same action also failed on the base revision, the reviewer must show how this branch made the failure worse or newly reachable.
+
+| Evidence | Decision |
+| --- | --- |
+| Only an internal caller can supply the alleged input, and the real interface rules it out | Reject the claim |
+| The complete code path proves the loss, but the required device is unavailable | Report the trace and explain what prevented reproduction |
+| A normal export loses the second label on this branch, and a one-label export works | Fix the two-label case and verify both exports before committing |
+| Fixing two labels repeatedly breaks one-label exports | Stop patching that behavior and record the conflict |
+
+P0 covers data loss, corruption, crashes, hangs and blocked core tasks. P1 covers other material wrong results. P2 requires an incorrect instruction that leads a reader to a specific wrong action. Reviewers skip style preferences, speculative edge cases and missing tests alone.
+
+If your project has constraints that reviewers need, mention a file such as `docs/review-constraints.md` in the root `AGENTS.md` or `CLAUDE.md`. Reviewers check the constraints against the implementation.
+
+## How a review ends
+
+| Phase | Limit | Purpose |
+| --- | --- | --- |
+| Code | 4 rounds | Review the full change once, then check fixes and affected callers. The last check only reports. |
+| Cleanup | Full suite | Run the tests and keep regression coverage. |
+| Docs | 2 rounds | Check instructions whose behavior changed and verify corrections. |
+| Final | 2 rounds | Check changes since the full sweep against earlier cases. Late P1s stay open. |
+| Spare | 2 by default | Reserve room for new device or test evidence and an extra docs check. Choose `spare:2` through `spare:6`. |
+
+The default limit is ten review rounds. Each phase ends early when there are no new fixes. If a reviewer missed part of the change, the report flags incomplete coverage. Run the command again to resume an interrupted review.
+
+The final report separates verified fixes, trace-only findings, blocked cases and remaining decisions. Review records stay under `~/.claude/multimodel-review-proof/`. The reviewer summary shows overlap and unique findings. Counts never determine whether a claim qualifies.
+
+![Sample reviewer summary comparing Astra, Terra and Opus across seven rounds.](assets/summary.png)
+
+*The screenshot uses sample data. See the [review rules](SKILL.md) and [runner guide](references/runner.md) for the exact workflow.*
+
+## Test
+
+From the skill directory, run both suites. They use temporary Git repositories and simulated reviewers, so they consume no model usage.
+
+```bash
+python3 tests/test_mmr.py
+python3 tests/test_review_safety.py
+```
+
+## License
+
+[MIT](LICENSE)
