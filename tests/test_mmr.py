@@ -111,7 +111,8 @@ def check(cond, label):
 def exercise_proof(mmr, path, change="a.txt:1"):
     """Add canned fixture evidence to lifecycle tests. real_bug_tests exercises the actual decision rules."""
     lines = path.read_text().splitlines()
-    accepted = False
+    accepted = {}
+    run = path.parents[2]
     for index, ln in enumerate(lines):
         cols = ln.split("\t")
         if cols[3] not in ("accepted", "open"):
@@ -120,17 +121,25 @@ def exercise_proof(mmr, path, change="a.txt:1"):
         note += (f" Path: {change} reader loads the item Change: {change} new return value "
                  "Expected: value from the spec Actual: stale value Proof: test test_read failed with stale value")
         if cols[3] == "accepted":
-            accepted = True
-            note += (" Risk: the new default could replace empty input Guard: test_empty passed empty value"
+            name = f"fixture-{run.name}-{path.parent.name}-{index}"
+            accepted[name] = {"promise": (run / "intent.md").read_text().strip(),
+                              "before": [["repro", "test_read", "stale value"], ["test_empty", "test_empty", "empty value"]],
+                              "after": []}
+            note += (f" Risk: simple | control test_empty => empty value Guard: {name} passed empty value"
                      " Distinct: independent input in this fixture")
         else:
             note += " Reason: deferred at the round limit"
         lines[index] = "\t".join(cols[:-1] + [note])
     path.write_text("\n".join(lines) + "\n")
     if accepted:
+        form = path.with_name("checks.json")
+        form.write_text(json.dumps(accepted))
         code, out = mmr("prove")
         check(code == 0, "record reproduction at the reviewed commit: " + out)
-        path.write_text("\n".join(line + (" After: pass test_read Recheck: test_empty passed empty value" if "\taccepted\t" in line else "")
+        for case in accepted.values():
+            case["after"] = [["repro", "test_read", "value from the spec"], case["before"][1]]
+        form.write_text(json.dumps(accepted))
+        path.write_text("\n".join(line + (" After: pass test_read Recheck: " + line.split(" Guard: ")[1].split(" Distinct:")[0] if "\taccepted\t" in line else "")
                                   for line in lines) + "\n")
 
 
@@ -1463,8 +1472,14 @@ def real_bug_tests(tmp, env, intent):
     row = "terra\tP1\tsrc/a.txt:1\taccepted\tLost value\t"
     path = "Path: src/b.txt:1 user imports a label Change: src/a.txt:1 new default "
     outcome = "Expected: keep the original Actual: replaced "
-    proof = ("Proof: test test_keep failed with replaced label Risk: skipping all imports would lose new labels "
-             "Guard: new import passed a new label still imports")
+    proof = ("Proof: test test_keep failed with replaced label Risk: simple | control test_new import => imported label "
+             "Guard: new-import passed a new label still imports")
+    form = triage.with_name("checks.json")
+    before = [["repro", "test_keep", "replaced"], ["test_new import", "test_new", "imported label"]]
+    def checks(rows, after):
+        form.write_text(json.dumps({"new-import": {"promise": intent.read_text().strip(),
+                                                    "before": rows, "after": after}}))
+    checks(before, [])
     note = path + outcome + proof
     def set_row(text, status="accepted"):
         triage.write_text(HEADER + row.replace("accepted", status) + text + "\n")
@@ -1481,7 +1496,9 @@ def real_bug_tests(tmp, env, intent):
         set_row(bad, label)
         check(mmr("prove")[0] != 0, "refuse a weak or invalid fix: " + label + " " + bad)
     set_row(note.replace("test test_keep failed with replaced label", "run import observed replaced label"))
+    checks([["repro", "import", "replaced"], before[1]], [])
     check(mmr("prove")[0] == 0, "directly observed import failure is admissible")
+    checks(before, [])
     set_row(note)
     (repo / "src/a.txt").write_text("already edited\n")
     check(mmr("prove")[0] == 1, "reject evidence after product edits")
@@ -1498,7 +1515,8 @@ def real_bug_tests(tmp, env, intent):
     for bad in [" After: failed adjacent case", " After: pass"]:
         set_row(note + bad)
         check(mmr("close", "--tests", "make test")[0] == 1, "no passing result or missing detail")
-    after = " After: pass test_keep Recheck: new import passed imported label"
+    checks(before, [["repro", "test_keep", "keep the original"], before[1]])
+    after = " After: pass test_keep Recheck: new-import passed imported label"
     set_row(note.replace("test_keep", "test_something_else") + after)
     check(mmr("close", "--tests", "make test")[0] == 1, "proof is bound to this fix")
     set_row(note + after)
@@ -1992,6 +2010,7 @@ def picker_tests(tmp):
         (folder / "scripts").mkdir(parents=True)
         (folder / "assets").mkdir()
         shutil.copy(MMR, folder / "scripts" / "mmr.py")
+        shutil.copy(Path(MMR).with_name("proof_gate.py"), folder / "scripts")
         (folder / "assets" / "picker.js").write_bytes(js)
 
     def g(cwd, *args):

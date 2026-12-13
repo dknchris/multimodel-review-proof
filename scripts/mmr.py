@@ -26,6 +26,8 @@ except ImportError:  # Windows: Freehand takes no lock there either.
     fcntl = None
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL_DIR / "scripts"))
+import proof_gate as gate
 RULES_FILE = SKILL_DIR / "assets" / "reviewer-rules.md"
 PICKER_JS = "assets/picker.js"
 SUMMARY_JS = "assets/summary.js"  # The reviewer summary shown when a review ends.
@@ -115,7 +117,7 @@ LISTED = {"choice": "A product decision is needed",
           "trace": "Proven by code trace only, awaiting reproduction"}
 STATUSES = ("accepted", "rejected", "open", *LISTED)
 LINKS = ("updates", "corrects", "withdraws", "resolves")
-FINDING_COLS = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note", "age", "tag", *LINKS]
+FINDING_COLS = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note", "age", "tag", *LINKS, "behavior", "prior_fix"]
 ROUND_COLS = ["round", "phase", "phase_round", "scope", "commit", "fix_commit",
               "clean", "accepted", "rejected", "open", "tests", "known_failures", "listed"]
 # Reviewers are never held to a format. These only count findings, on a best-effort basis.
@@ -239,7 +241,7 @@ def current_findings(run):
                     action = "Withdrawn" if row.get("withdraws") else "Reopened"
                     for original in prior.get("_resolved") or [prior]:
                         active[original["id"]] = dict(original, status="blocked", tag="", _locked=True,
-                            note=f"{action} by {row['id']}. {why} See {prior_id} in findings.tsv for the attempted fix.")
+                            note=f"{action} by {row['id']}. {row['summary']}. {why} See {prior_id} in findings.tsv for the attempted fix.")
                     continue
                 row["_locked"] = True
             elif fixed:
@@ -276,6 +278,9 @@ def result(run, s):
         head = f"Finished with {len(unresolved)} unresolved finding(s)"
     if coverage_history(run, s):
         head = "Finished with incomplete coverage" if head == "Converged" else head + " (incomplete coverage)"
+    pending = unresolved_history(run, s)
+    if pending:
+        head = ("Finished" if head == "Converged" else head) + f" with {len(pending)} unverified earlier conflict(s)"
     return head + "".join([f"; {still} docs finding(s) left open" if still else "",
                            f"; {unchecked} docs fix(es) no round re-checked" if unchecked else ""])
 
@@ -1254,6 +1259,135 @@ def init_flags(a):
     return reviewers, effort, fast, CAPS, a.max_rounds
 
 
+def case_memory(run, s):
+    """Recover only closed decisions. A fresh round ID never buys a second correction."""
+    known = dict(s.get("prior_cases", {}))
+    assigned, saved = {}, {}
+    for row in read_tsv(run / "findings.tsv"):
+        if row["status"] == "rejected":
+            continue
+        rd = round_dir(run, int(row["round"]))
+        if rd not in saved:
+            saved[rd] = read_json(rd / "proof.json").get("approved", []) if (rd / "proof.json").exists() else []
+        proof = next((a for a in saved[rd] if a["loc"] == row["loc"] and a["summary"] == row["summary"]
+                      and a.get("checks") and a["checks"]["key"] == row.get("behavior")), None)
+        parent = row.get("corrects") or row.get("updates") or row.get("withdraws")
+        evidence = fields(row, legacy=not s.get("proof_version"))
+        key = row.get("behavior") or assigned.get(parent)
+        if not key and row["status"] == "blocked":
+            guard = evidence.get("guard", "").partition(" passed ")[0]
+            if guard in known:
+                key = guard
+            else:
+                key = f"blocked-{run.name[4:]}-{row['id'].lower()}"
+        if not key and row["status"] != "accepted":
+            continue
+        name = f"{run.name}-{row['id'].lower()}"
+        key = key or "legacy-" + name[4:]
+        assigned[row["id"]] = key
+        if row["status"] == "accepted" and s.get("proof_version", 1) >= 3 and not proof:
+            die(f"Missing archived checks for {name}. Recover the original proof before continuing.")
+        frozen = proof["checks"] if proof else None
+        previous = known.get(key, {})
+        entry = gate.history_entry(name, row, evidence, frozen, previous)
+        entry["trigger"] = evidence.get("path", "").partition(" ")[2]
+        entry["files"] = sorted(set(previous.get("files", [])) | {row["loc"].rsplit(":", 1)[0]})
+        entry["local"] = row["id"]
+        if entry.get("locked"):
+            entry["reason"] = row["note"]
+        known[key] = entry
+    return known
+
+
+def repository_id(top):
+    common = git(top, "rev-parse", "--git-common-dir")
+    return hashlib.sha256(os.fsencode((Path(top) / common).resolve())).hexdigest()
+
+
+def prior_cases(top, branch, head, base, explicit, left_out):
+    """Select the same branch across worktrees, or a named handoff after a rewrite."""
+    root, repo_id = runs_dir(top), repository_id(top)
+    history = {}
+    selected = Path(explicit).resolve() if explicit else None
+    matched = False
+    for path in sorted(RUNS_HOME.glob("*/run-*/run.json"), key=lambda p: p.parent.name):
+        if path.is_symlink() or not path.is_file():
+            continue
+        other = path.parent
+        named = other.resolve() == selected
+        try:
+            state = read_json(path)
+        except (ValueError, OSError):
+            if named or other.parent == root:
+                die(f"Cannot read prior state {path}. Restore it before continuing.")
+            continue
+        if state.get("repository_id", "") != repo_id and not (
+                not state.get("repository_id") and other.parent == root):
+            continue
+        if not named and state.get("branch") != branch:
+            tip = state.get("last_reviewed")
+            if not tip or not is_ancestor(top, tip, head) or is_ancestor(top, tip, base):
+                continue
+        if not (other / "findings.tsv").exists():
+            continue
+        matched |= named
+        if set(state.get("left_out", [])) != set(left_out) and left_out:
+            if named:
+                die("Prior review used different exclusions. Keep excluded material out of the handoff.")
+            continue
+        for key, entry in case_memory(other, state).items():
+            if "local" not in entry and not named and (state.get("branch") != branch or key in history):
+                continue
+            entry.pop("local", None)
+            if (history.get(key, {}).get("locked") and not entry.get("locked")) or (
+                    history.get(key, {}).get("corrected") and not entry.get("corrected")):
+                continue
+            history[key] = entry
+    if selected and not matched:
+        die("--follow-up needs a prior run directory from this Git repository.")
+    return history
+
+
+def history_lines(cases):
+    for key, item in cases.items():
+        limit = "locked" if item.get("locked") else "correction spent" if item.get("corrected") else item["status"]
+        yield f"- {key} ({item['origin']}, {limit}) {item['location']}: {item['summary']}"
+        if item.get("reason"):
+            yield "  Latest conflict: " + item["reason"]
+        if item.get("promise"):
+            yield "  Original promise: " + item["promise"]
+        for name, (test, want) in item.get("tests", {}).items():
+            yield f"  {name}: {test} => {want}"
+        for old in item.get("legacy", []):
+            yield "  Previous reproduction and guard: " + old
+
+
+def unresolved_history(run, s):
+    locked = {key: item for key, item in s.get("prior_cases", {}).items() if item.get("locked")}
+    if not locked:
+        return {}
+    path = run / "follow-up.json"
+    try:
+        data = gate.read(path) if path.is_file() else {}
+    except (ValueError, OSError):
+        return locked
+    closed = read_tsv(run / "rounds.tsv")
+    head = closed[-1]["fix_commit"] if closed else s.get("snapshot_commit") or s["start_head"]
+    pending = dict(locked)
+    for key, item in locked.items():
+        record = data.get(key)
+        if not isinstance(record, dict) or record.get("commit") != head or not gate.text(record.get("evidence")):
+            continue
+        if record.get("status") == "verified" and record.get("checks") == item.get("tests", {}):
+            pending.pop(key)
+    return pending
+
+
+def blocked_cases(run, s):
+    return s.get("proof_version", 1) >= 3 and (bool(unresolved_history(run, s)) or
+            any(r["status"] == "blocked" for r in current_findings(run)))
+
+
 def cmd_init(a):
     top = repo_root(a.repo)
     root = runs_dir(top)
@@ -1301,6 +1435,8 @@ def cmd_init(a):
                  or branch in ("main", "master"))
     if protected:
         created = a.branch or f"multimodel-review-proof/{stamp}"
+    prior = prior_cases(top, created or branch, head, merge_base, a.follow_up, left_out)
+    if protected:
         git(top, "switch", "-q", "-c", created)
         print(f"Created branch {created} (was on {branch or 'detached HEAD'}).")
         branch = created
@@ -1331,12 +1467,20 @@ def cmd_init(a):
         "created_branch": created, "snapshot_commit": snapshot, "left_out": left_out,
         "full_sweeps": min(FULL_SWEEPS, run_caps["code"]),
         "sweep_min_old": SWEEP_MIN_OLD, "codex_sweeps_from": CODEX_SWEEPS_FROM, "final_check": True,
-        "bar": True, "fix_checks": CAPS["code"] - 1, "proof_version": 2,
+        "bar": True, "fix_checks": CAPS["code"] - 1, "proof_version": 3,
+        "repository_id": repository_id(top), "prior_cases": prior, "intent_sha256": gate.digest(intent),
         "phase_rounds": {"code": 0, "docs": 0, "final": 0, "evidence": 0},
         "phases": {"code": "pending", "docs": "pending", "final": "pending"},
         "open_round": None, "last_reviewed": None, "stopped": None, "finished": False,
     })
     (root / "latest").write_text(name + "\n")
+    if prior:
+        print(f"Carried {len(prior)} earlier behaviors. Check their tests, correction limits and latest conflicts.")
+        blocked = {key: {"commit": "", "status": "open", "evidence": "", "checks": {}}
+                   for key, item in prior.items() if item.get("locked")}
+        if blocked:
+            write_json(run / "follow-up.json", blocked)
+            print(f"Check earlier conflicts separately in {run / 'follow-up.json'}.")
     print(f"Run: {run}\nBranch: {branch}\nBase: {base} at {merge_base[:12]}\n"
           f"{settings_line(read_json(run / 'run.json'))}\n"
           + (runner_note + "\n" if runner_note else "") + "Next: mmr.py next --phase code")
@@ -1584,9 +1728,11 @@ def cmd_next(a):
         scope, start = "since-sweep", sweeps_before(run)[-1]["commit"]
         if start == head:
             incomplete = bool(coverage_history(run, s))
-            phases["final"] = "ended" if incomplete else "converged"
+            blocked = blocked_cases(run, s)
+            phases["final"] = "ended" if incomplete or blocked else "converged"
             save(run, s)
-            print(("Final skipped with incomplete coverage" if incomplete else "Final converged")
+            print(("Final skipped with incomplete coverage" if incomplete else
+                   "Final skipped with blocked cases" if blocked else "Final converged")
                   + ": Nothing changed since the last full sweep, so there is nothing to check. Next: Done steps.")
             return
     if start == head:
@@ -1599,6 +1745,8 @@ def cmd_next(a):
     (rd / "diff.patch").write_text(diff)
     findings = current_findings(run)
     fixes = []
+    if s.get("proof_version", 1) >= 3:
+        fixes.extend(history_lines(case_memory(run, s)))
     for f in findings:
         if f["status"] == "accepted":
             if "_previous" in f:
@@ -2148,6 +2296,10 @@ def cmd_barrier(a):
             for i, limit in enumerate(limits, 1):
                 print(f"Incomplete coverage ({who}/{i}): {limit}")
         print("Barrier passed: triage may start.")
+        if s.get("proof_version", 1) >= 3:
+            print("Proof v3: read references/checks.md and run plan before prove. Use stable behavior keys.")
+            for line in history_lines(case_memory(run, s)):
+                print(line)
         if s.get("proof_version", 1) >= 2:
             print("Before edits, check test isolation and name what the patch could break. "
                   "Use related rejected paths as guards. Link prior cases by ID.")
@@ -2402,7 +2554,61 @@ def passing_guard(value, loc, field):
     return name.strip()
 
 
-def check_evidence(s, rd, meta, rows, closing=False):
+def check_contracts(s, rd, rows, approvals, closing, planning):
+    run = rd.parent.parent
+    intent = (run / "intent.md").read_text().strip()
+    gate.require(gate.digest(intent) == s["intent_sha256"], "Intent changed. Restore the original user promise.")
+    history = case_memory(run, s)
+    checks = rd / "checks.json"
+    data = {} if planning else gate.read(checks)
+    seen = set()
+    for row, approval in zip(rows, approvals):
+        f = approval["evidence"]
+        key = gate.key_for(f)
+        gate.require(key not in seen, f"Merge overlapping fixes for {key} and include all their scenarios.")
+        seen.add(key)
+        row["behavior"] = key
+        old = history.get(key, {})
+        parent = row.get("corrects") or row.get("withdraws")
+        if parent:
+            gate.require(old.get("local") == parent, f"Reuse the behavior key of {parent}.")
+        if old:
+            gate.require(not old.get("locked"), f"{key}: prior conflict is blocked. Report it without another edit.")
+            if old.get("local"):
+                gate.require(parent, f"{key}: link the failed fix with Corrects: or Withdraws:.")
+            if old.get("corrected") and not row.get("withdraws"):
+                die(f"{key}: correction already spent. Stop and report the repeated conflict.")
+            if not old.get("local"):
+                row["prior_fix"] = old["origin"]
+        else:
+            filename = row["loc"].rsplit(":", 1)[0]
+            for alias, item in history.items():
+                if (item.get("trigger") == f["path"].partition(" ")[2] and
+                        row["summary"] == item["summary"] and (item.get("locked") or item.get("corrected"))):
+                    die(f"{alias}: same conflict under a different key. Preserve the correction limit.")
+                if (row["summary"] == item["summary"] or filename in item["files"]) and "distinct" not in f:
+                    die(f"Compare with {alias}. Reuse its key for a correction, or explain a different "
+                        "trigger and result with Distinct: on a separate finding.")
+        rollback = bool(row.get("withdraws"))
+        mode, cases, carry = gate.contracts(f, old, rollback)
+        if old.get("mode"):
+            gate.require(gate.ROLES[mode] >= gate.ROLES[old["mode"]], f"{key}: do not weaken the earlier checks.")
+        if old.get("legacy") and not rollback:
+            gate.require(len(cases) >= len(old["legacy"]) + 1,
+                         f"{key}: add explicit guards for the older reproduction and working paths.")
+        if planning:
+            data[key] = gate.template(cases, carry)
+        else:
+            gate.require(key in data, f"Missing checks for {key}.")
+            approval["checks"] = gate.inspect_case(f, data[key], intent, old, closing, rollback)
+    gate.require(set(data) == seen, "checks.json must cover exactly the accepted behaviors.")
+    if planning:
+        gate.require(not checks.exists(), "Keep existing checks.json. Edit only the cases that need updating.")
+        write_json(checks, data)
+        print(f"Complete {checks} with the promise, exact test or steps and measured values before editing.")
+
+
+def check_evidence(s, rd, meta, rows, closing=False, planning=False):
     """Validate the recorded evidence and bind fixes to this round. The fixer judges the actual behavior."""
     saved = rd / "proof.json"
     record = read_json(saved) if closing and saved.exists() else {}
@@ -2418,6 +2624,13 @@ def check_evidence(s, rd, meta, rows, closing=False):
             continue
         f = fields(row, legacy=bool(record) and "proof_version" not in record and not strict)
         link_case(row, f, prior, used, strict)
+        if s.get("proof_version", 1) >= 3 and status == "blocked" and not row.get("updates"):
+            marker = re.match(r"^Behavior:\s+([a-z][a-z0-9-]{1,79})\s+", row["note"])
+            key = marker[1] if marker else f.get("guard", "").partition(" passed ")[0]
+            if key and key in s.get("prior_cases", {}):
+                row["behavior"] = key
+            elif row["note"].startswith("Behavior:"):
+                die(f"{loc}: use a printed prior behavior key or Updates: for a local case.")
         required = ["path", "change", "expected", "actual", "proof"]
         if status == "accepted":
             required += ["guard"] + (["after"] if closing else [])
@@ -2462,10 +2675,25 @@ def check_evidence(s, rd, meta, rows, closing=False):
         approval = {k: row[k] for k in ("reviewers", "sev", "loc", "summary")}
         approval["evidence"] = {k: v for k, v in f.items() if k not in ("after", "recheck")}
         approvals.append(approval)
+    if s.get("proof_version", 1) >= 3 and approvals:
+        try:
+            check_contracts(s, rd, [r for r in rows if r["status"] == "accepted"], approvals, closing, planning)
+        except (OSError, ValueError) as error:
+            die(f"Proof v3: {error}")
+    for approval in approvals:
         if closing and (record.get("commit") != meta["commit"] or approval not in record.get("approved", [])):
-            die(f"{loc}: Missing or changed pre-fix evidence. Run prove at the reviewed commit before fixing. "
+            die(f"{approval['loc']}: Missing or changed pre-fix evidence. Run prove at the reviewed commit before fixing. "
                 "Do not backfill evidence after editing.")
     return approvals
+
+
+def cmd_plan(a):
+    _, s, rd, meta, rows, accepted, *_ = review_rows(a)
+    if s.get("proof_version", 1) < 3:
+        die("This run uses its earlier proof rules. Use prove directly.")
+    if not accepted:
+        die("No accepted changes to plan.")
+    check_evidence(s, rd, meta, rows, planning=True)
 
 
 def cmd_prove(a):
@@ -2565,12 +2793,13 @@ def cmd_close(a):
     write_json(rd / "coverage.json", gaps)
     write_tsv_rows(run / "findings.tsv", FINDING_COLS, [
         {"id": f"R{n}-{i}", "round": n, "phase": phase, "reviewers": ",".join(row["reviewers"]),
-         **{key: row.get(key, "") for key in LINKS},
+        **{key: row.get(key, "") for key in (*LINKS, "behavior", "prior_fix")},
          **{k: row[k] for k in ("sev", "loc", "status", "summary", "note", "age", "tag")}}
         for i, row in enumerate(rows, 1)])
     # A gap changes the verdict. It never buys another round or restarts discovery.
     done = not accepted and not held
-    clean = done and not gaps
+    blocked = blocked_cases(run, s)
+    clean = done and not gaps and not blocked
     incomplete = bool(coverage_history(run, s))
     write_tsv_rows(run / "rounds.tsv", ROUND_COLS, [{
         "round": n, "phase": phase, "phase_round": meta["phase_round"], "scope": meta["scope"],
@@ -2591,7 +2820,7 @@ def cmd_close(a):
         # stay open for the owner, and the review goes on, unless this is also the run's last round.
         ended = bool(held and s.get("fix_checks") and not hard_last)
         if done or ended:
-            phases["code"] = "converged" if done and not incomplete else "ended"
+            phases["code"] = "converged" if done and not incomplete and not blocked else "ended"
             lead = ("Code finished with incomplete coverage." if incomplete else "Code converged.") if done else (
                 f"Code ended at its limit with {len(held)} finding(s) open. They are in the report for the "
                 "owner, and the fixes made so far stay in.")
@@ -2616,7 +2845,7 @@ def cmd_close(a):
         if listed:
             message = (f"{len(listed)} late P1(s) listed for the report, not looped on. " + message)
         if done:
-            phases["final"] = "ended" if incomplete else "converged"
+            phases["final"] = "ended" if incomplete or blocked else "converged"
             message = (f"{len(listed)} late P1(s) listed for the report. " if listed else "") + \
                 ("Final finished with incomplete coverage." if incomplete else "Final converged.") + " Next: Done steps."
         elif held:
@@ -2636,6 +2865,9 @@ def cmd_close(a):
         s["stopped"] = f"Hard stop at {max_rounds(s)} rounds."
     if s["stopped"]:
         message = f"STOP: {s['stopped']} Next: Done steps."
+    if blocked:
+        message = message.replace("Code converged.", "Code finished with blocked cases.").replace(
+            "Final converged.", "Final finished with blocked cases.")
     save(run, s)
     ages = [row["age"] for row in rows]
     dated = ", ".join(f"{ages.count(age)} {age}" for age in AGES + ["unknown"] if age in ages)
@@ -2698,6 +2930,7 @@ def cmd_status(a):
     if s.get("left_out") and (run / "review-source").exists():
         print(f"Isolated review source: {run / 'review-source'}")
     print(settings_line(s))
+    print(f"Proof version: {s.get('proof_version', 1)}")
     print(f"Rounds used: {s['rounds']} of {max_rounds(s)}  By phase: {s['phase_rounds']}")
     print(f"Phases: {s['phases']}")
     if s["stopped"]:
@@ -2916,6 +3149,9 @@ def summary_data(run, s, winner=None):
         note += f", {withdrawn} withdrawn"
     if coverage_history(run, s):
         note += ", incomplete coverage"
+    pending = unresolved_history(run, s)
+    if pending:
+        note += f", {len(pending)} unverified earlier conflict(s)"
     return {"note": note, "winner": winner, "rows": rows}
 
 
@@ -2974,6 +3210,8 @@ def late_lines(run):
 
 def squash_block(run, s):
     """Only this run's exact WIP chain may be folded. A subject prefix alone proves nothing."""
+    if unresolved_history(run, s):
+        return "Earlier conflicts still need verification on the reviewed commit."
     repo, start = s["repo"], s["start_head"]
     if s.get("rewrite_ok") or not is_ancestor(repo, start, "HEAD"):
         return "The branch was rewritten during the review."
@@ -3048,6 +3286,24 @@ def cmd_report(a):
                    f"{st['p01']} | {st['p2']} | {st['clean_rounds']} | {st['avg_minutes']:.1f} |")
     leader = leader_by_rule(stats) if any(st["accepted"] for st in stats.values()) else "none"
     out += ["", f"Leader by rule (accepted unique P0/P1, then accepted, then fewest rejected): {leader}", ""]
+    if s.get("proof_version", 1) >= 3:
+        history = read_tsv(run / "findings.tsv")
+        attempts = [r for r in history if r["status"] == "accepted"]
+        corrections = [r for r in attempts if r.get("corrects") or r.get("prior_fix")]
+        fixed = sum(r["status"] == "accepted" for r in findings)
+        out += ["## Fix history", "", "| Current fixes | Accepted entries | Corrections | Withdrawals |",
+                "|---:|---:|---:|---:|",
+                f"| {fixed} | {len(attempts)} | {len(corrections)} | {len(rollback_rows(run))} |", ""]
+        for r in corrections:
+            out.append(f"- {r['id']} corrected {r.get('corrects') or r['prior_fix']} ({r['behavior']}).")
+        if s.get("prior_cases"):
+            out += ["", "## Earlier reviews", "", *history_lines(s["prior_cases"]), ""]
+            pending = unresolved_history(run, s)
+            for key, item in s["prior_cases"].items():
+                if item.get("locked"):
+                    out.append(f"- {key} remains unverified." if key in pending else
+                               f"- {key} verified separately. {gate.read(run / 'follow-up.json')[key]['evidence']}")
+        out.append("")
     gaps = coverage_history(run, s)
     if gaps:
         out += ["## Coverage limits", ""]
@@ -3222,6 +3478,7 @@ def main():
     c = sub.add_parser("init")
     c.add_argument("--base")
     c.add_argument("--intent-file")
+    c.add_argument("--follow-up", help="Earlier run directory in this repository, for a rewritten or renamed branch")
     c.add_argument("--new", action="store_true")
     c.add_argument("--branch")
     c.add_argument("--trailer")
@@ -3277,6 +3534,7 @@ def main():
     c.add_argument("--run", help="A run folder to read instead of this repo's current run")
     c.add_argument("--git", help="Read history from this repo instead of the run's checkout")
     c.set_defaults(fn=cmd_ages)
+    sub.add_parser("plan", help="Prepare a checks.json form for this round").set_defaults(fn=cmd_plan)
     c = sub.add_parser("prove", help="Record each reproduced failure at the reviewed commit before editing")
     c.add_argument("--source", help="The isolated path where the failure and guard ran, required with exclusions")
     c.add_argument("--test-file", action="append", default=[], help="One changed test path, relative to the repo")

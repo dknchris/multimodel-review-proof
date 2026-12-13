@@ -68,10 +68,16 @@ class ReviewSafety(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", msg)
 
-    def start(self, *extra, spec="opus sonnet"):
+    def start(self, *extra, spec="opus sonnet", legacy=True):
         info = self.mmr("init", "--base", "main", "--intent-file", str(self.intent), "--spec", spec, *extra)
         self.run_dir = Path(info.split("Run: ")[1].splitlines()[0])
         self.source = self.run_dir / "review-source"
+        # These fixtures exercise in-flight v2 ledgers, including their original
+        # prove/verify and transfer formats. test_contracts starts fresh v3 runs.
+        if legacy:
+            state = self.state()
+            state["proof_version"] = 2
+            (self.run_dir / "run.json").write_text(json.dumps(state))
         self.next()
 
     def next(self, phase="code", *extra):

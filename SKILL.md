@@ -25,6 +25,8 @@ python3 ~/.claude/skills/multimodel-review-proof/scripts/mmr.py status
 4. Write a short intent file outside the repo. Use the request, PR, commits and product decisions to name who uses the change, their action, the promised outcome and behavior to preserve. Include relevant supported combinations and failure semantics. Avoid leading reviewers to a suspected implementation. Ask one focused question only if intent affects correctness and cannot be inferred.
 5. Inspect `git status --short`. Exclude unrelated or private work with repeated `--leave-out <path>`. If scope is unclear, ask. Run `mmr init --intent-file <file> --spec "<options>"` with the exact normalized spec from `Init:`, adding any project attribution via `--trailer "<line>"` and `--base <ref>` if specified. The default range starts at the merge base with the default branch. On the base or detached HEAD this creates a separate branch. It saves included uncommitted work in a WIP commit. Report branch and snapshot creation. If empty, ask for a base. On exit 5 exclude sensitive files unconditionally. Confirm inclusion of large files or embedded repos before using `--allow-flagged`. Never push.
 
+New reviews use proof v3. For a follow-up, compare the prior run and its unresolved behaviors before initializing. Reuse its behavior keys. If the branch or checkout changed after a rewrite, pass `--follow-up <prior run directory>` to init. Read [the follow-up rules](references/checks.md#corrections-and-follow-ups) for existing conflicts. Never reset the budget by starting another review. Finish an active v1 or v2 run under its saved rules.
+
 ## One round
 
 1. Run `mmr next --phase code` or the exact phase the helper requests. Add a short `--note` or `--note-file` for measured device or test results. Read any project constraints. Check `Last allowed round` before editing. Exit 3 goes to Done. On exit 6 use [history changes](references/runner.md#history-changes).
@@ -47,10 +49,12 @@ Evaluate each claim independently of votes, severity and reviewer identity. Merg
 
 ### Before editing
 
+**For v3, read [the check format](references/checks.md) before accepting a fix.** After writing triage, run `mmr plan` and fill the round's `checks.json` before `prove`. Record results for every risk, including previous checks. After edits fill the after rows before `verify`. The helper compares test identifiers and outcomes with the frozen records. You must independently confirm the test reached its intended assertion and that the result fulfills the original promise. A missing action, weaker test or silently skipped item cannot count as a fix.
+
 1. **Check the test environment first.** Inspect setup, cleanup and remote writes before a reproduction or suite. Use disposable data, an isolated account or a local service. A shared helper can still change a real user's saved settings. If isolation cannot be established, skip the unsafe operation and report the coverage gap. A pre-existing test hazard is still relevant to deciding what may safely run.
 2. **Predict how this specific edit could break a working case.** Inspect the current and prior answers, including rejected claims. Turn any related claim into a check of what must stay working. A rejection about the base version never exempts the proposed fix from this check. If a scenario already fails, distinguish it from a working neighbor and test that neighbor. Record why the change cannot affect any related path you exclude.
 3. **Exercise both sides of a state change.** After a disconnect, check that stale results disappear AND that reconnecting to the same populated account restores search with a blank query. Check another account, empty data and input arriving during reload when relevant. For a recovery rule, also test ordinary damage with the same visible markers. Check final output, including persisted state. If a timing claim depends on a lock, check what gets read before the lock. Use controlled scheduling only if the same order is reachable in normal use.
-4. Run the most relevant previously working case plus earlier affected reproductions and guards. A broad green suite alone is insufficient. Keep the case names and results in the run folder. If the required guard cannot be exercised safely, leave the reproduced defect blocked. If only a trace exists, report it as such.
+4. For each predicted failure, run the nearest working case under the exact at-risk precondition. Change one dimension at a time. Use the state checks for recovery and partial success, and the concurrent checks for overlapping operations in both orders. Also rerun earlier affected reproductions and guards. Preserve logs without sensitive data. If the required guard cannot be exercised safely, leave the reproduced defect blocked. If only a trace exists, report it as such.
 
 ### Evidence and triage
 
@@ -58,7 +62,7 @@ The reviewer can respond freely. Only the fixer's ledger has a schema. Omit the 
 
 ```tsv
 reviewers	sev	loc	status	summary	note
-terra,astra	P1	src/retry.py:42	accepted	Retry drops the last item	Path: ui/sync.py:18 user resumes an interrupted queue Change: src/retry.py:42 new bound skips tail Expected: all queued items per guide.md:8 Actual: last item missing Proof: test test_resume failed with 1 of 2 delivered Risk: widening the range can duplicate completed items Guard: test_partial passed each item delivered once
+terra,astra	P1	src/retry.py:42	accepted	Retry drops the last item	Path: ui/sync.py:18 user resumes an interrupted queue per guide.md:8 Change: src/retry.py:42 new bound skips tail Expected: both delivered once Actual: last item missing Proof: test test_resume failed with 1 of 2 delivered Risk: state | control test_partial completed item => delivered once | recovery test_restart queue reopened => empty queue Guard: resume-queue passed completed item and restart
 terra	P1	src/list.py:9	rejected	Empty list crashes	Picker blocks empty selection at ui/select.py:17.
 astra	-	-	rejected	No actionable claim	Formatting only
 ```
@@ -68,7 +72,7 @@ Use repo-relative `file:line` for loc and at the start of Path and Change. Cite 
 Use the current IDs printed by the barrier. Link the same behavior even if its line moved. Read [case links and examples](references/runner.md#case-links) before triaging any repeat, correction or withdrawal. Keep all links unchanged between prove and close. Only closing the round changes the current results. The full history stays in `findings.tsv`.
 
 - `accepted` requires `Proof: test <name> failed <specific mismatch>` or `Proof: run <steps> observed <wrong result>`. A passing test, setup error, skipped assertion or mock-only failure does not qualify. Limit the summary, severity and `Actual:` to the demonstrated failure. Put any additional consequence proved only by code in `Inferred: <cited causal path>`. For example, an incorrect sign-out error proves that error. Claiming a remote overwrite requires separate evidence.
-- Before prove add `Risk: <what the proposed fix could break>` and `Guard: <name> passed <observed result>`. Use one stable name for a group of related checks and record each result. After testing append `After: pass <reproduction results> Recheck: <same name> passed <observed result>`. Preserve every earlier field. For instance, append `After: pass both items delivered Recheck: test_partial passed each item delivered once` to the accepted example.
+- Before prove use the [v3 risk and guard format](references/checks.md#record-the-checks). After testing append `After: pass <reproduction results> Recheck: <same key> passed <observed result>`. Preserve every earlier field. Only for a resumed v2 run keep the free-text Risk and original grouped Guard and Recheck. V1 keeps Guard and After.
 - `trace` requires `Proof: trace <complete deterministic chain with citations>` and `Reason: <why the failure could not be run>`. This is report-only. Try a safe focused reproduction before settling for a trace. When a link is missing, reject with the missing evidence and what you checked.
 - `choice` requires a proven defect with `Options: <distinct user outcomes and costs>` when the right remedy is a product decision. Never silently replace the promise with a refusal, skipped step or smaller feature.
 - `blocked` requires a reproduction and `Reason: <specific barrier to a safe fix>`. Use `open` with `Reason:` for the last permitted round or a late P1. Neither is a clean result.
@@ -92,6 +96,8 @@ If a transfer, commit hook or tree comparison fails, stop the batch. Inspect the
 End each phase at its first round without new fixes or once the helper stops it. Ten total rounds by default. Never spend unused rounds looking for more. Carry forward pending choices, blocked items and trace-only reports without presenting them as fixed. If a later change resolves an earlier claim, verify it and explain the resolution explicitly.
 
 ## Done
+
+Recheck any inherited conflicts on the final reviewed commit. Read the report's current fixes, corrections, withdrawals and earlier conflicts separately. Name the latest failure and each still-unverified outcome. Never equate accepted attempts with distinct bugs fixed.
 
 On completion or stop, run `mmr archive` for this run's Codex chats, then `mmr report` even if archive fails. Give the result first, phases and counts, exact checks and outcomes, unresolved impact, coverage limits, unchecked docs fixes and the report path. Distinguish reproduced fixes from static traces. Keep rejected candidates in the audit only. If no issues qualify say so without padding. Name any unresolved P0 first.
 
