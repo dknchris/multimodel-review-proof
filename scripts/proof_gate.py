@@ -1,4 +1,4 @@
-"""Version 3. Compare observed outcomes with a plan frozen on the reviewed revision.
+"""Proof versions 3 and 4. Compare observed outcomes with a plan frozen on the reviewed revision.
 
 Never execute a check from a record. The fixer runs it and judges its relevance.
 """
@@ -44,6 +44,116 @@ def key_for(evidence):
 
 ROLES = {"simple": {"control"}, "state": {"control", "recovery"},
          "concurrent": {"control", "recovery", "competing", "reverse"}}
+
+
+# v4. Declare what the change touches, independently of the chosen mode.
+# Effects come from the original intent AND the fix. Never infer them from
+# natural language keywords, a file extension or a reviewer's severity.
+EFFECTS = {"pure", "persistence", "failure", "lifecycle", "fallback", "order", "concurrent"}
+BOUNDARY = {"fallback": "exhausted", "order": "conflict", "failure": "opposite"}
+
+
+def effects_for(tags):
+    effects = set(tags.split(","))
+    require(effects <= EFFECTS and ("pure" not in effects or len(effects) == 1),
+            "List effects separated by commas: " + ", ".join(sorted(EFFECTS)) + ". Use pure alone.")
+    return effects
+
+
+def outcomes(intent):
+    result = {}
+    for line in intent.splitlines():
+        line = line.strip()
+        if not line.startswith("Outcome "):
+            continue
+        header, _, body = line.partition(" | ")
+        parts = header.split()
+        trigger, sep, target = body.partition(" => ")
+        require(len(parts) == 3 and re.fullmatch(r"[a-z][a-z0-9-]{1,79}", parts[1])
+                and text(trigger) and sep and text(target) and " => " not in target,
+                "Use Outcome <behavior> <effects> | <supported case> => <complete observable result>.")
+        _, key, tags = parts
+        result.setdefault(key, []).append((line, effects_for(tags), target))
+    return result
+
+
+def risk_v4(evidence, intent, old):
+    key = key_for(evidence)
+    header, *items = [part.strip() for part in evidence["risk"].split("|")]
+    mode, _, tags = header.partition(" ")
+    require(mode in ROLES and tags, "Use Risk: <mode> <effects> | control ... e.g. state fallback.")
+    effects = effects_for(tags)
+    rules = outcomes(intent).get(key, [])
+    matched = [r for r in rules if r[2] == evidence["expected"]]
+    require(not rules or matched or old.get("tests") or old.get("legacy"),
+            f"{key}: Expected must equal the complete frozen outcome. Use choice for a smaller result.")
+    prior = set(old.get("effects", [])) - {"pure"}
+    applicable = matched or rules
+    needed = prior.union(*(r[1] - {"pure"} for r in applicable))
+    require(needed <= effects, f"{key}: include the effects {sorted(needed - effects)}.")
+    minimum = "concurrent" if "concurrent" in effects else "simple" if effects == {"pure"} else "state"
+    require(ROLES[minimum] <= ROLES[mode], f"{key}: the declared effects require {minimum} checks.")
+    if mode == "simple":
+        require(text(evidence.get("reason")), f"{key}: explain in Reason: why only a pure transformation changes.")
+    roles = set()
+    normalized = [mode]
+    identifiers = set()
+    for item in items:
+        role, _, rest = item.partition(" ")
+        identifier = rest.split(" ", 1)[0]
+        if role in BOUNDARY.values():
+            require(role not in roles or rest != "repro", "Do not reuse a boundary role as the reproduction.")
+            if rest == "repro":
+                require(role != "opposite" and "primary" not in roles,
+                        "The reproduction may cover only one exhausted or conflict case.")
+                roles.update([role, "primary"])
+                continue
+            # Preserve extra scenarios in the same comparison as ordinary controls.
+            normalized.append("control " + rest)
+        else:
+            normalized.append(item)
+        require(identifier not in identifiers, f"{key}: use distinct test identifiers for different checks.")
+        identifiers.add(identifier)
+        roles.add(role)
+    extra = {role for tag, role in BOUNDARY.items() if tag in effects}
+    missing = (ROLES[mode] | extra) - roles
+    require(not missing, f"{key}: add distinct checks for {sorted(missing)} under the same constraint.")
+    return dict(evidence, risk=" | ".join(normalized)), sorted(effects), [r[0] for r in matched]
+
+
+def isolation(data, commit):
+    require(set(data) == {"commit", "mode", "target", "writes", "protect"} and data["commit"] == commit,
+            "Run preflight for this revision before testing.")
+    require(data["mode"] in ("temporary", "disposable") and data["writes"] in ("disabled", "isolated")
+            and text(data["target"]) and text(data["protect"]) and data["target"] != data["protect"],
+            "Name a disposable target and the mechanism that prevents writes to real data.")
+    return data
+
+
+def disposable_cleanup(value, writes):
+    state, _, observed = value.partition(" | ")
+    require(state == writes and text(observed),
+            f"Confirm {writes} | <observed destinations and job cleanup> for the disposable environment. "
+            "Stop and report any escaped or uncertain writes.")
+
+
+def rejection(note):
+    """Return both citations for an unchanged claim. Other reasons disprove a different premise."""
+    if note.startswith("Unchanged | "):
+        parts = [s.strip() for s in note.split("|")]
+        require(len(parts) == 8 and all(map(text, parts)),
+                "Use Unchanged | configuration | access | data and action | base result | head result | "
+                "base file:line explanation | head file:line explanation.")
+        require(parts[4] == parts[5], "The same configuration has different results. Investigate changed exposure.")
+        for ref in parts[6:]:
+            require(not ref.startswith("old@") and re.match(r".+?:[1-9]\d*\s+\S", ref),
+                    "Explain each result with a citation on that revision.")
+        return parts[6:]
+    reason, _, detail = note.partition(": ")
+    require(reason in {"Guarded", "Unsupported", "Duplicate", "Scope", "No impact"} and text(detail),
+            "Use Unchanged with the same configuration on both revisions, or Guarded:, Unsupported:, "
+            "Duplicate:, Scope: or No impact: with specific evidence.")
+    return []
 
 
 def scenarios(evidence):
@@ -139,6 +249,54 @@ def inspect_case(evidence, record, intent, old, closing, withdrawal=False):
             "targets": {name: [before[name][0], outcome] for name, outcome in want.items()}}
 
 
+def form_v4(evidence, intent, old, withdrawal):
+    normalized, effects, promises = risk_v4(evidence, intent, old)
+    mode, cases, carry = contracts(normalized, old, withdrawal)
+    form = template(cases, carry)
+    if promises:
+        form["promise"] = promises[0] if len(promises) == 1 else ""
+    else:
+        # An unanticipated regression needs an independent source for the full
+        # expected value. A previous revision cannot define a new feature.
+        form["baseline"] = ["", "", "", ""]
+    form.update(constraint="", vary={k: "" for k in cases}, cleanup="")
+    return normalized, effects, promises, form
+
+
+def inspect_v4(evidence, record, intent, old, closing, withdrawal, revisions):
+    normalized, effects, promises, form = form_v4(evidence, intent, old, withdrawal)
+    key = key_for(evidence)
+    require(isinstance(record, dict) and set(record) == set(form),
+            f"{key}: use the v4 checks.json form from plan.")
+    selected = {k: record[k] for k in ("promise", "before", "after")}
+    if promises:
+        require(record["promise"] in promises, f"{key}: quote the matching Outcome line in full.")
+    checked = inspect_case(normalized, selected, intent, old, closing, withdrawal)
+    # The same execution cannot simultaneously demonstrate incompatible results
+    # when a correction reuses a test from a previous round.
+    for phase in ("before", "targets"):
+        seen = {}
+        for command, result in checked[phase].values():
+            require(seen.setdefault(command, result) == result,
+                    f"{key}: conflicting values for the same {phase} check. Keep the earlier outcome.")
+    if not promises:
+        base = record["baseline"]
+        require(isinstance(base, list) and len(base) == 4 and all(map(text, base))
+                and base[0] in revisions and base[1:3] == checked["targets"]["repro"]
+                and not base[3].startswith("old@") and re.match(r".+?:[1-9]\d*\s+\S", base[3]),
+                f"{key}: establish the same repro and full target on the base or pre-fix revision "
+                "with [full revision, exact repro, result, file:line explanation].")
+        checked["baseline"] = base
+    vary = record["vary"]
+    require(text(record["constraint"]) and isinstance(vary, dict) and set(vary) == set(form["vary"])
+            and all(text(v) and v != record["constraint"] for v in vary.values()),
+            f"{key}: name the fixed constraint and what varies in each neighboring case.")
+    require(text(record["cleanup"]) if closing else record["cleanup"] == "",
+            f"{key}: keep cleanup empty until tested, then describe the observed isolation and cleanup result.")
+    checked.update(effects=effects, constraint=record["constraint"], vary=vary)
+    return checked
+
+
 def history_entry(name, row, evidence, frozen, previous):
     """Carry concrete tests forward once per original case, including old versions."""
     item = dict(previous)
@@ -151,6 +309,8 @@ def history_entry(name, row, evidence, frozen, previous):
     if frozen:
         item["promise"] = frozen["promise"]
         item["mode"] = frozen["mode"]
+        if "effects" in frozen:
+            item["effects"] = frozen["effects"]
         item["tests"] = {k if k.startswith("prior/") else f"prior/{name}/{k}": pair
                          for k, pair in frozen["targets"].items()}
     elif row["status"] == "accepted":

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 import test_review_safety as fixture
-from test_mmr import HEADER, load_module
+from test_mmr import HEADER, PREFLIGHT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import proof_gate as gate
@@ -119,26 +119,31 @@ class Lifecycle(unittest.TestCase):
     docs = fixture.ReviewSafety.docs
 
     def begin(self, *args):
+        self.intent.write_text("Display up to ten labels. Keep single selections working.\n"
+                               "Outcome labels pure | two labels => a, b\n"
+                               "Outcome labels pure | three labels => a, b, c")
         fixture.ReviewSafety.start(self, *args, legacy=False)
-        self.assertEqual(self.state()["proof_version"], 3)
+        self.assertEqual(self.state()["proof_version"], 4)
         self.reply("[P1] labels.py:2 selection is truncated")
 
     def show(self, args):
         return self.call(sys.executable, "labels.py", *args.split(), cwd=self.source if self.state()["left_out"] else None)
 
     def plan(self, n, *flags, suffix=""):
+        self.mmr(*PREFLIGHT)
         inputs = " ".join("abc"[:n])
         self.cmd = "python3 labels.py " + inputs
         self.note = (f"Path: labels.py:1 select {inputs} Change: labels.py:2 output truncated "
                      f"Expected: {inputs.replace(' ', ', ')} Actual: {self.show(inputs)} "
                      f"Proof: run {self.cmd} observed {self.show(inputs)} "
-                     "Risk: simple | control single selection => a Guard: labels passed prints a" + suffix)
+                     "Reason: pure CLI formatting Risk: simple pure | control single selection => a Guard: labels passed prints a" + suffix)
         self.row(self.note)
         self.mmr("plan")
         self.path = self.rd / "checks.json"
         self.form = json.loads(self.path.read_text())
         case = self.form["labels"]
-        case["promise"] = "Keep single selections working."
+        case["constraint"] = "same invocation"
+        case["vary"]["single selection"] = "one input"
         case["before"][0][1] = self.cmd
         case["before"][1][1] = "single python3 labels.py a"
         self.measure("before")
@@ -146,6 +151,8 @@ class Lifecycle(unittest.TestCase):
 
     def measure(self, when):
         case = self.form["labels"]
+        if when == "after":
+            case["cleanup"] = "checked temporary files only"
         case[when] = [[name, cmd, self.show(cmd.split("labels.py ")[1])] for name, cmd, _ in case["before"]]
         self.path.write_text(json.dumps(self.form))
 
@@ -212,7 +219,7 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("spent", self.mmr("plan", fails=True))
         # A late standalone block cannot use Updates because its parent belongs to
         # a different review. Carry it into the next run even if both reviewers are quiet.
-        self.row(self.note + " Reason: spent in prior review", "blocked")
+        self.row("Behavior: labels " + self.note.split(" Reason:")[0] + " Reason: spent in prior review", "blocked")
         self.assertIn("not clean", self.mmr("close"))
         self.assertIn("labels", (self.run_dir / "findings.tsv").read_text().splitlines()[-1].split("\t"))
         fixture.ReviewSafety.start(self, "--new", legacy=False)
@@ -244,7 +251,7 @@ class Lifecycle(unittest.TestCase):
         self.reply("[P1] labels.py:2 fourth label")
         self.row(self.note.replace("Corrects: R1-1", "Corrects: R2-1"))
         self.mmr("prove", fails=True)
-        self.row(self.note.split(" Risk:")[0] + " Updates: R2-1 Reason: repeated failure", "blocked")
+        self.row(self.note.split(" Reason:")[0] + " Updates: R2-1 Reason: repeated failure", "blocked")
         self.mmr("close")
         self.begin("--new")
         self.assertTrue(self.state()["prior_cases"]["labels"]["locked"])

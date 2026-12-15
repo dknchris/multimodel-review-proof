@@ -96,16 +96,17 @@ The reviewer summary shows overlap and unique findings. Counts never determine w
 
 ## Checking the fixes
 
-New runs use proof v3. Claude records the promised user outcome, the failing case and an individual result for each at-risk workflow. The helper generates a form with `plan`, freezes the evidence with `prove` and compares the same observations in `verify` and `close`. Claude still needs to read the actual results. Shared state and concurrent operations require recovery and ordering checks. Follow-up reviews carry the earlier tests and correction budget. See [the check format and examples](references/checks.md). Older active reviews keep their original proof rules.
+New runs use proof v4. Claude freezes the complete outcome in the review intent and records isolation with `preflight` before testing. Comparisons use the same configuration and access on both revisions. Changes to fallback, ordering, error handling and lifecycle require checks under the relevant failure conditions. The helper generates a form with `plan`, freezes the evidence with `prove` and compares the same observations in `verify` and `close`. Claude still needs to read the actual results. Shared state and concurrent operations require recovery and ordering checks. Follow-up reviews carry the earlier tests and correction budget. See [the check format and examples](references/checks.md). Older active reviews keep their original proof rules.
 
 ## Test
 
-From the skill directory, run all three suites. They use temporary Git repositories and simulated reviewers, so they consume no model usage.
+From the skill directory, run all four suites. They use temporary Git repositories and simulated reviewers, so they consume no model usage.
 
 ```bash
 python3 tests/test_mmr.py
 python3 tests/test_review_safety.py
 python3 tests/test_contracts.py
+python3 tests/test_v4.py
 ```
 
 ## License

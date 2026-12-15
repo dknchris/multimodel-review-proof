@@ -73,7 +73,7 @@ class ReviewSafety(unittest.TestCase):
         self.run_dir = Path(info.split("Run: ")[1].splitlines()[0])
         self.source = self.run_dir / "review-source"
         # These fixtures exercise in-flight v2 ledgers, including their original
-        # prove/verify and transfer formats. test_contracts starts fresh v3 runs.
+        # prove/verify and transfer formats. test_contracts starts fresh runs.
         if legacy:
             state = self.state()
             state["proof_version"] = 2

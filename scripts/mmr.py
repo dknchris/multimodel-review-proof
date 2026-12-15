@@ -1415,6 +1415,10 @@ def cmd_init(a):
     intent = Path(a.intent_file).read_text().strip() if a.intent_file else ""
     if not intent:
         die("Intent is required, so reviewers can tell what counts as wrong behavior.")
+    try:
+        gate.outcomes(intent)
+    except ValueError as error:
+        die(f"Proof v4: {error}")
     if run_on == "codex" and not shutil.which(CODEX):
         die("Codex CLI not found.")
     if any(SENSITIVE_RE.search(Path(p).name) for p in dirty):
@@ -1467,7 +1471,7 @@ def cmd_init(a):
         "created_branch": created, "snapshot_commit": snapshot, "left_out": left_out,
         "full_sweeps": min(FULL_SWEEPS, run_caps["code"]),
         "sweep_min_old": SWEEP_MIN_OLD, "codex_sweeps_from": CODEX_SWEEPS_FROM, "final_check": True,
-        "bar": True, "fix_checks": CAPS["code"] - 1, "proof_version": 3,
+        "bar": True, "fix_checks": CAPS["code"] - 1, "proof_version": 4,
         "repository_id": repository_id(top), "prior_cases": prior, "intent_sha256": gate.digest(intent),
         "phase_rounds": {"code": 0, "docs": 0, "final": 0, "evidence": 0},
         "phases": {"code": "pending", "docs": "pending", "final": "pending"},
@@ -2297,7 +2301,17 @@ def cmd_barrier(a):
                 print(f"Incomplete coverage ({who}/{i}): {limit}")
         print("Barrier passed: triage may start.")
         if s.get("proof_version", 1) >= 3:
-            print("Proof v3: read references/checks.md and run plan before prove. Use stable behavior keys.")
+            if s["proof_version"] >= 4:
+                print("Proof v4: read references/checks.md. Run preflight BEFORE any tests. "
+                      "Use Outcome keys from intent.md. Plan, prove and verify each batch.")
+                intent = (run / "intent.md").read_text().strip()
+                if gate.digest(intent) != s["intent_sha256"]:
+                    die("Intent changed. Restore the frozen intent before proceeding.")
+                for rules in gate.outcomes(intent).values():
+                    for line, _, _ in rules:
+                        print(line)
+            else:
+                print("Proof v3: read references/checks-v3.md and run plan before prove. Use stable behavior keys.")
             for line in history_lines(case_memory(run, s)):
                 print(line)
         if s.get("proof_version", 1) >= 2:
@@ -2554,11 +2568,42 @@ def passing_guard(value, loc, field):
     return name.strip()
 
 
-def check_contracts(s, rd, rows, approvals, closing, planning):
+def cmd_preflight(a):
+    """Record the inspected isolation boundary. This never executes tests or provisions an environment."""
+    run, s = load(a.repo)
+    if s.get("proof_version", 1) < 4:
+        die("Older review. Inspect isolation manually and follow the saved proof rules.")
+    rd = round_dir(run, s["open_round"] or die("No open round."))
+    head = read_json(rd / "round.json")["commit"]
+    if (rd / "proof.json").exists() or git(s["repo"], "rev-parse", "HEAD") != head:
+        die("Record isolation on the reviewed revision before testing or proving fixes.")
+    try:
+        plan = gate.isolation(dict(commit=head, mode=a.mode, target=a.target, writes=a.writes,
+                                   protect=a.protect), head)
+    except ValueError as error:
+        die(f"Proof v4: {error}")
+    write_json(rd / "isolation.json", plan)
+    print("Recorded isolation only. Verify containment before running anything. Stop if real writes are possible.")
+
+
+def check_rejection(s, meta, row):
+    try:
+        refs = gate.rejection(row["note"])
+    except ValueError as error:
+        die(f"Proof v4: {row['loc']}: {error}")
+    if refs:
+        # Use the original base even in a fix check. A defect introduced by
+        # the previous edit cannot become pre-existing in the next round.
+        cite(s, dict(meta, commit=s["base_commit"]), refs[0])
+        cite(s, meta, refs[1])
+
+
+def check_contracts(s, rd, meta, rows, approvals, closing, planning):
     run = rd.parent.parent
     intent = (run / "intent.md").read_text().strip()
     gate.require(gate.digest(intent) == s["intent_sha256"], "Intent changed. Restore the original user promise.")
     history = case_memory(run, s)
+    v4 = s["proof_version"] >= 4
     checks = rd / "checks.json"
     data = {} if planning else gate.read(checks)
     seen = set()
@@ -2590,17 +2635,37 @@ def check_contracts(s, rd, rows, approvals, closing, planning):
                     die(f"Compare with {alias}. Reuse its key for a correction, or explain a different "
                         "trigger and result with Distinct: on a separate finding.")
         rollback = bool(row.get("withdraws"))
-        mode, cases, carry = gate.contracts(f, old, rollback)
+        if v4:
+            normalized, _, _, form = gate.form_v4(f, intent, old, rollback)
+        else:
+            normalized = f
+        mode, cases, carry = gate.contracts(normalized, old, rollback)
         if old.get("mode"):
             gate.require(gate.ROLES[mode] >= gate.ROLES[old["mode"]], f"{key}: do not weaken the earlier checks.")
         if old.get("legacy") and not rollback:
             gate.require(len(cases) >= len(old["legacy"]) + 1,
                          f"{key}: add explicit guards for the older reproduction and working paths.")
         if planning:
-            data[key] = gate.template(cases, carry)
+            data[key] = form if v4 else gate.template(cases, carry)
         else:
             gate.require(key in data, f"Missing checks for {key}.")
-            approval["checks"] = gate.inspect_case(f, data[key], intent, old, closing, rollback)
+            if v4:
+                checked = gate.inspect_v4(f, data[key], intent, old, closing, rollback,
+                                          {s["base_commit"], meta["range_start"]})
+                if "baseline" in checked:
+                    rev, _, _, source = checked["baseline"]
+                    cite(s, dict(meta, commit=rev), source)
+                approval["checks"] = checked
+            else:
+                approval["checks"] = gate.inspect_case(f, data[key], intent, old, closing, rollback)
+    if v4:
+        gate.require((rd / "isolation.json").is_file(), "Run preflight before testing.")
+        isolation = gate.isolation(gate.read(rd / "isolation.json"), meta["commit"])
+        for approval in approvals:
+            approval["isolation"] = isolation
+            if closing and isolation["mode"] == "disposable":
+                key = approval["checks"]["key"]
+                gate.disposable_cleanup(data[key]["cleanup"], isolation["writes"])
     gate.require(set(data) == seen, "checks.json must cover exactly the accepted behaviors.")
     if planning:
         gate.require(not checks.exists(), "Keep existing checks.json. Edit only the cases that need updating.")
@@ -2621,6 +2686,8 @@ def check_evidence(s, rd, meta, rows, closing=False, planning=False):
         if status == "rejected":
             if re.search(r"(?i)(?<!\S)(?:Resolves|Updates|Corrects|Withdraws):", row["note"]):
                 die(f"{loc}: A rejection cannot change an earlier finding.")
+            if s.get("proof_version", 1) >= 4:
+                check_rejection(s, meta, row)
             continue
         f = fields(row, legacy=bool(record) and "proof_version" not in record and not strict)
         link_case(row, f, prior, used, strict)
@@ -2677,9 +2744,9 @@ def check_evidence(s, rd, meta, rows, closing=False, planning=False):
         approvals.append(approval)
     if s.get("proof_version", 1) >= 3 and approvals:
         try:
-            check_contracts(s, rd, [r for r in rows if r["status"] == "accepted"], approvals, closing, planning)
+            check_contracts(s, rd, meta, [r for r in rows if r["status"] == "accepted"], approvals, closing, planning)
         except (OSError, ValueError) as error:
-            die(f"Proof v3: {error}")
+            die(f"Proof v{s['proof_version']}: {error}")
     for approval in approvals:
         if closing and (record.get("commit") != meta["commit"] or approval not in record.get("approved", [])):
             die(f"{approval['loc']}: Missing or changed pre-fix evidence. Run prove at the reviewed commit before fixing. "
@@ -3296,6 +3363,17 @@ def cmd_report(a):
                 f"| {fixed} | {len(attempts)} | {len(corrections)} | {len(rollback_rows(run))} |", ""]
         for r in corrections:
             out.append(f"- {r['id']} corrected {r.get('corrects') or r['prior_fix']} ({r['behavior']}).")
+        if s["proof_version"] >= 4 and attempts:
+            out += ["", "## Checked outcomes", ""]
+            for attempt in attempts:
+                rd = round_dir(run, int(attempt["round"]))
+                proofs = read_json(rd / "proof.json")["approved"]
+                for approval in proofs:
+                    ck = approval["checks"]
+                    if ck["key"] == attempt["behavior"]:
+                        out.append(f"- {attempt['id']} {ck['key']} ({ck['mode']}, {', '.join(ck['effects'])}). "
+                                   f"Expected {ck['targets']['repro'][1]}. "
+                                   f"Recorded {len(ck['targets'])} checks in a {approval['isolation']['mode']} environment.")
         if s.get("prior_cases"):
             out += ["", "## Earlier reviews", "", *history_lines(s["prior_cases"]), ""]
             pending = unresolved_history(run, s)
@@ -3534,6 +3612,12 @@ def main():
     c.add_argument("--run", help="A run folder to read instead of this repo's current run")
     c.add_argument("--git", help="Read history from this repo instead of the run's checkout")
     c.set_defaults(fn=cmd_ages)
+    c = sub.add_parser("preflight", help="Record test isolation before running reproductions and controls")
+    c.add_argument("--mode", choices=["temporary", "disposable"], required=True)
+    c.add_argument("--target", required=True, help="Disposable fixture or sandbox, without identifiers")
+    c.add_argument("--writes", choices=["disabled", "isolated"], required=True)
+    c.add_argument("--protect", required=True, help="How all real writes, including queued jobs, are prevented")
+    c.set_defaults(fn=cmd_preflight)
     sub.add_parser("plan", help="Prepare a checks.json form for this round").set_defaults(fn=cmd_plan)
     c = sub.add_parser("prove", help="Record each reproduced failure at the reviewed commit before editing")
     c.add_argument("--source", help="The isolated path where the failure and guard ran, required with exclusions")

@@ -1,52 +1,87 @@
-# Proof v3
+# Proof v4
 
-Use this for a fresh run. `mmr status` prints the saved proof version. Finish v1 and v2 in their original format. No extra model calls, credentials or test runners are required. Claude runs each check and reads the output. The helper compares the recorded values and identities. It cannot judge whether a test exercises the promised behavior.
+Use `mmr status` to identify the version. Existing v3 runs use the [original form](checks-v3.md). Never restart a review to switch formats. Claude evaluates evidence. The helper compares what Claude records and never executes a command from a record.
+
+## Freeze the outcome at initialization
+
+Write readable intent before starting the review. Add one line for each distinct promised outcome or essential behavior to preserve. Derive these from the request, product contract and existing workflows, independently of any proposed edit.
+
+```text
+Outcome cache-warning lifecycle | delete fails during rotation with listable files => dialog names the files after rotation
+Outcome backup-skip order | privileged parts unavailable on a device-only schedule => access reason saved and error notification posted
+Outcome remove-folder fallback | shell unavailable and local deletion possible => folder removed
+```
+
+Use `Outcome <stable-key> <effects> | <trigger and constraints> => <whole observable result>`. Use a lowercase key of 2–80 letters, digits or hyphens starting with a letter. Reuse it across review rounds. A key may have several outcomes. Keep the result short enough to compare exactly. Include what users see, the selected item and required side effects. For a list of failed files, “warning shown” is insufficient. If only a weaker fix is feasible, surface `choice` or `blocked` before editing tests or code. Never change intent to fit a fix.
+
+## Check test isolation first
+
+Before any reproduction or control, inspect setup, execution, delayed jobs, cleanup and destinations. Verify that every write stays inside temporary fixtures or a disposable environment. After the barrier, record this once for the round before running checks.
+
+```bash
+mmr preflight --mode temporary --target "isolated test directory" --writes isolated --protect "temporary home and local fake job sink"
+```
+
+Use `temporary` for a local fixture and `disposable` for a dedicated test account, device or emulator. Use `disabled` for no writes or `isolated` for writes contained entirely in the fixture. The helper records this declaration. It does not create a sandbox. A debug build, restored preferences or stopping a real job after enqueueing cannot prevent writes. For a scheduler, use a disposable schedule, disposable sources and an isolated destination or intercept the real dispatch boundary before any enqueue. Verify the assertion still reaches the real behavior. If containment is uncertain, skip the unsafe run, report the gap, and use `trace` for a complete path or `blocked` for an already reproduced case. Apply this same inspection to full suites, even when no fix is accepted.
+
+## Decide whether the change caused the problem
+
+For an unchanged outcome, use one shared configuration, permissions, data, action and timing for both revisions. Compare the original base to the reviewed commit. Also compare the parent of a review fix when judging a new regression. Give the same normalized result only if both the consequence and its reachability are unchanged.
+
+```text
+Unchanged | offline desktop | folder readable | open empty folder | empty list | empty list | ui/list.py:5 empty branch | ui/list.py:8 same empty branch
+```
+
+The two citations refer to the base and reviewed revisions respectively. Compare a shell-blocked device with the same shell-blocked device. If an old path could never run there, identical behavior on a different device cannot disprove new exposure. A changed outcome requires investigation. A complete untested path belongs in `trace`. Other rejections begin with `Guarded:`, `Unsupported:`, `Duplicate:`, `Scope:` or `No impact:` and give the specific guard, missing link, prior ID, scope exclusion or absent consequence with evidence. Never use those labels to bypass the comparison.
 
 ## Choose cases before writing a fix
 
-Write the user's original promise in `intent.md` at initialization. Treat it as fixed for the run. Read it independently of the proposed remedy. If retry should rerun the selected schedule, asserting that the wrong schedule no longer ran is insufficient. Check for an available retry, the intended selection, the refusal path and preserved history. A suppressed action, blank screen, silently skipped item or deleted test cannot establish success. When the intended outcome is ambiguous, use `choice`.
+Use `Risk: <mode> <effects> | <role> <test-id> <scenario> => <observed target>`. Combine all effects from the frozen outcome, the particular fix and earlier rounds with commas, without spaces. Add as many independent checks as needed.
 
-For each acceptance identify a stable behavior key such as `schedule-retry`. Reuse it across edits and sessions. One acceptance per key per round. Use separate keys for genuinely independent outcomes. Compare related prior and rejected claims, including cases with new locations. Record a specific control for every risk. Hold the vulnerable precondition fixed while varying the other input.
+| Effect | Minimum mode | Required cases |
+|---|---|---|
+| `pure` | `simple` | Only a stateless transformation, including straightforward text changes. Explain why in `Reason:` and provide a `control`. |
+| `persistence` or `lifecycle` | `state` | `control` and `recovery` for a state change, persistence, restart, retry or rotation. Check the actual result after re-entry. |
+| `failure` | `state` | Also `opposite` for the alternate success or failure outcome under the same conditions. |
+| `fallback` | `state` | Also `exhausted` with every alternative unavailable. Verify the failure reaches the caller and data stays intact. |
+| `order` | `state` | Also `conflict` with both reasons present. Verify which reason wins and what is persisted or notified. |
+| `concurrent` | `concurrent` | Also `competing` and `reverse` for the two reachable orders. Verify what survives a write between scan and action. |
 
-| Mode | Required observations beyond the original failure |
-|---|---|
-| `simple` | `control` for the closest working case the edit could break |
-| `state` | `control` and `recovery` for changes to shared, stored or cached state, lifecycle, partial failure and retries |
-| `concurrent` | Both state checks plus `competing` and `reverse` for competing operations and the other relevant ordering or boundary |
-
-Use the strongest applicable mode. Add as many cases of each role as needed. Realistic examples include a language change while stopped and while running, a second rotation during processing, and a hidden list with cloud-only, device-first and overlapping settings. Vary the writer count independently of file size. For shared storage, compare reopening and physical reconnection, including another handle recording damage or a repair. Check changes during a read and progress continuing beyond a wait deadline. Control timing only where production permits the order. Check persisted state and what the user sees after re-entry. A fault that fails to reach its target assertion is a setup failure. If a required guard cannot be demonstrated safely, leave the case blocked.
+Every state case needs control and recovery. Concurrent cases need both plus the two ordering cases. `fallback` covers the corresponding failure and `order` covers conflicting reasons. Add `failure` for a separate failure path. Use `exhausted repro` or `conflict repro` only when the primary reproduced defect itself exercises that exact case. Keep the complementary working path as a separate control. For example, a total failure that is already broken must be a reproduction, never a passing guard. Choose the strongest relevant mode. Keep identifiers unique and specify real parameters, timing and observable effects. A failing setup, wrong configuration or substitute that bypasses the changed code is insufficient.
 
 ## Record the checks
 
-1. Write the normal `triage.tsv` row. Keep `Actual` and `Expected` as concrete, comparable values. Put citations and explanations in the surrounding fields. Use one line for the note. For example
+1. After preflight, run the reproduction and all controls on the reviewed tip. Use exact normalized outcomes. Keep sanitized supporting evidence in the round folder. An example accepted note for the `remove-folder` outcome above follows.
 
 ```text
-Path: ui.py:8 user restores a mixed config while apps are hidden Change: restore.py:12 fallback ignores source priority Expected: device selected Actual: cloud selected Proof: run mixed-hidden observed cloud selected Risk: state | control cloud-only hidden apps => cloud selected | recovery grant-again visible apps => device selected Guard: config-restore passed hidden cloud-only and grant checks
+Path: ui.py:8 user removes a folder without a shell Change: files.py:12 misses local delete Expected: folder removed Actual: folder remains Proof: test remove-local failed folder remains Risk: state fallback | control local-file => file removed | recovery retry-local => folder removed after retry | exhausted deny-local => error reported and folder kept Guard: remove-folder passed file, retry and denial
 ```
 
-Each risk segment uses `role test-id scenario => expected value`. Start the scenario with an exact, distinct test identifier or named manual run. Use meaningful IDs. Avoid literal pipes and arrows in case descriptions. Record genuine passing guards before writing `passed`. The primary test name or steps are the text between `test` and `failed`, or `run` and `observed`, in Proof.
-
-2. Run `mmr plan` after the barrier. It creates the round's `checks.json` form from accepted rows and earlier checks. Fill in an exact relevant excerpt from the frozen intent as `promise`. In each `before` row keep the scenario name and add the exact test and observed value. Keep `after` empty. For the example above
+2. Run `mmr plan`. It prepares `checks.json`. If there are several matching outcomes choose the applicable full line. Record the fixed constraint, the input varied for each neighboring case, and the actual results. In each row use the scenario name, exact test identifier or labeled steps, and observed value. The primary identifier must match `Proof`. A control's identifier is its first word. Keep `after` and `cleanup` empty.
 
 ```json
 {
-  "config-restore": {
-    "promise": "Restore from the preferred source while keeping cloud-only restores available.",
+  "remove-folder": {
+    "promise": "Outcome remove-folder fallback | shell unavailable and local deletion possible => folder removed",
+    "constraint": "no shell and the same local filesystem",
+    "vary": {"local-file": "regular file", "retry-local": "retry after granting access", "deny-local": "deny deletion"},
     "before": [
-      ["repro", "mixed-hidden", "cloud selected"],
-      ["cloud-only hidden apps", "cloud-only on hidden list", "cloud selected"],
-      ["grant-again visible apps", "grant-again after permission return", "device selected"]
+      ["repro", "remove-local", "folder remains"],
+      ["local-file", "local-file", "file removed"],
+      ["retry-local", "retry-local", "folder removed after retry"],
+      ["deny-local", "deny-local", "error reported and folder kept"]
     ],
-    "after": []
+    "after": [],
+    "cleanup": ""
   }
 }
 ```
 
-Use actual values from test output or the device. Keep supporting logs or a sanitized description of manual steps in the run folder. Use one consistent representation of variable data, for example `restart once` as established by comparing two process IDs. Never fill from the desired values, store sensitive logs, or execute commands from history automatically. Confirm prior test commands are still applicable and safe. A test used as the reproduction must reach its target assertion and fail on that outcome.
+For an unexpected regression outside the enumerated outcomes, cite the relevant original intent verbatim in `promise`. The generated `baseline` requires `[full base or range-start SHA, exact repro identifier, full expected result, "file:line explanation"]`. Establish that result on the earlier code under identical conditions by run or complete trace. A new feature with no prior implementation needs its own frozen promise. Never use a new key or a weaker baseline to evade a promised outcome.
 
-3. Run `mmr prove` before product edits, using the normal source and test-file options. If a value differs, investigate and reclassify the case. Do not change a promised outcome to fit a proposed implementation. When a plan needs repair, edit the existing form. The helper never overwrites it.
+3. Run `mmr prove` before product edits with the normal source and test-file options. Check failures and repair the plan without rerunning reviewers. The helper preserves an existing form. Never populate observations from targets. Hold the vulnerable condition fixed and change one relevant input at a time. A distinct name alone proves nothing.
 
-4. After editing, repeat the same operations and record `after` rows with the same scenario and test identifiers and the actual new values. The reproduction must now equal Expected. Every other outcome must match its own target. Compare the primary action, selected target, side effects and failures directly with the quoted promise. For the example, verify the mixed selection became `device selected` and the other two results stayed unchanged. Append `After: pass mixed-hidden selected the device Recheck: config-restore passed cloud-only and grant checks` to the note. Run `mmr verify` before committing. Close and isolated transfers repeat the checks. If a fix is withdrawn before commit, remove only that acceptance from checks.json, record its failure as blocked and recheck all surviving changes.
+4. Repeat all checks after editing. Record the same identifiers and measured outcomes in `after`. Record observed cleanup and any pending jobs in `cleanup`. With disposable devices or accounts, start it with the exact writes mode and a pipe, for example `isolated | jobs drained and disposable storage cleared` or `disabled | dispatch intercepted and no jobs queued`. If anything escaped the fixture, stop and report it. Inspect the whole result against the original product promise, even when the tests pass. Append `After: pass <result> Recheck: <key> passed <observations>` to the note. Run `mmr verify` before committing. Close and isolated transfer validate again. If a fix is withdrawn before commit, remove only that acceptance from the form, record its failure as blocked and rerun all surviving checks.
 
 ## Corrections and follow-ups
 

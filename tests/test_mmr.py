@@ -108,11 +108,16 @@ def check(cond, label):
     passed += 1
 
 
+PREFLIGHT = ("preflight", "--mode", "temporary", "--target", "temporary repository",
+             "--writes", "isolated", "--protect", "fake runners and temporary home")
+
+
 def exercise_proof(mmr, path, change="a.txt:1"):
     """Add canned fixture evidence to lifecycle tests. real_bug_tests exercises the actual decision rules."""
     lines = path.read_text().splitlines()
     accepted = {}
     run = path.parents[2]
+    base = json.loads((run / "run.json").read_text())["base_commit"]
     for index, ln in enumerate(lines):
         cols = ln.split("\t")
         if cols[3] not in ("accepted", "open"):
@@ -124,19 +129,23 @@ def exercise_proof(mmr, path, change="a.txt:1"):
             name = f"fixture-{run.name}-{path.parent.name}-{index}"
             accepted[name] = {"promise": (run / "intent.md").read_text().strip(),
                               "before": [["repro", "test_read", "stale value"], ["test_empty", "test_empty", "empty value"]],
-                              "after": []}
-            note += (f" Risk: simple | control test_empty => empty value Guard: {name} passed empty value"
+                              "baseline": [base, "test_read", "value from the spec", change + " fixture source"],
+                              "constraint": "same local fixture", "vary": {"test_empty": "empty input"},
+                              "after": [], "cleanup": ""}
+            note += (f" Reason: pure value transform Risk: simple pure | control test_empty => empty value Guard: {name} passed empty value"
                      " Distinct: independent input in this fixture")
         else:
             note += " Reason: deferred at the round limit"
         lines[index] = "\t".join(cols[:-1] + [note])
     path.write_text("\n".join(lines) + "\n")
     if accepted:
+        assert mmr(*PREFLIGHT)[0] == 0
         form = path.with_name("checks.json")
         form.write_text(json.dumps(accepted))
         code, out = mmr("prove")
         check(code == 0, "record reproduction at the reviewed commit: " + out)
         for case in accepted.values():
+            case["cleanup"] = "temporary repository only"
             case["after"] = [["repro", "test_read", "value from the spec"], case["before"][1]]
         form.write_text(json.dumps(accepted))
         path.write_text("\n".join(line + (" After: pass test_read Recheck: " + line.split(" Guard: ")[1].split(" Distinct:")[0] if "\taccepted\t" in line else "")
@@ -720,9 +729,9 @@ def sweep_tests(tmp, env, intent):
     check(mmr("next", "--phase", "code")[0] == 0, "round 3 opens")
     check(json.loads((run / "rounds" / "03" / "round.json").read_text())["scope"] == "full", "round 3 is full")
     review(3, ["P1\tsrc/deep/f.txt:8\taccepted\tOnly in new code\tf.txt: Fix 8",
-               "P1\tsrc/deep/f.txt:1\trejected\tOld line\tPre-existing: f.txt:1",
+               "P1\tsrc/deep/f.txt:1\trejected\tOld line\tUnchanged | CLI | local | read first line | original | original | src/deep/f.txt:1 first line | src/deep/f.txt:1 first line",
                "P1\tf.txt:5\trejected\tShort path\tGuarded: f.txt:5",
-               "P1\tnope.txt:3\trejected\tNo such file\tNo such file"])
+               "P1\tnope.txt:3\trejected\tNo such file\tUnsupported: No such file"])
     edit({8: "c4 8"}, "WIP round 3")
     code, out = mmr("close", "--tests", "make test")
     check(code == 0 and "Sweep 3 found nothing new on code an earlier sweep reviewed, so delta rounds" in out,
@@ -973,7 +982,7 @@ def one_sweep_tests(tmp, env, intent):
           "Final runs after a Code that ended, with the open findings in its ledger")
     answers(6, "finding")
     (run / "rounds" / "06" / "triage.tsv").write_text(
-        HEADER + "terra\tP1\ta.txt:1\trejected\tLate P1 again\tAlready open as R4-1\n")
+        HEADER + "terra\tP1\ta.txt:1\trejected\tLate P1 again\tDuplicate: Already open as R4-1\n")
     check("Final converged" in mmr("close")[1], "a re-raised open finding is rejected, and Final converges")
     report = mmr("report")[1]
     opened = report.split("## Open items")[1].split("\n## ")[0]
@@ -1469,15 +1478,21 @@ def real_bug_tests(tmp, env, intent):
     check(json.loads((run / "run.json").read_text())["bar"] is True, "a new run asks for proof")
     check(mmr("next", "--phase", "code")[0] == 0, "bar round 1")
     triage = answers(1)
+    assert mmr(*PREFLIGHT)[0] == 0
     row = "terra\tP1\tsrc/a.txt:1\taccepted\tLost value\t"
     path = "Path: src/b.txt:1 user imports a label Change: src/a.txt:1 new default "
     outcome = "Expected: keep the original Actual: replaced "
-    proof = ("Proof: test test_keep failed with replaced label Risk: simple | control test_new import => imported label "
+    proof = ("Proof: test test_keep failed with replaced label Reason: pure import mapping Risk: simple pure | control test_new import => imported label "
              "Guard: new-import passed a new label still imports")
     form = triage.with_name("checks.json")
     before = [["repro", "test_keep", "replaced"], ["test_new import", "test_new", "imported label"]]
     def checks(rows, after):
         form.write_text(json.dumps({"new-import": {"promise": intent.read_text().strip(),
+                                                    "constraint": "same local label file",
+                                                    "vary": {"test_new import": "new label"},
+                                                    "baseline": [g("rev-parse", "main"), rows[0][1],
+                                                                 "keep the original", "src/a.txt:1 first label"],
+                                                    "cleanup": "temp only" if after else "",
                                                     "before": rows, "after": after}}))
     checks(before, [])
     note = path + outcome + proof
@@ -1536,7 +1551,7 @@ def real_bug_tests(tmp, env, intent):
     other = row.replace("accepted", "choice").replace("Lost value", "Protocol conflict")
     second = row.replace("accepted", "blocked").replace("Lost value", "Lost cross-device label")
     triage.write_text(base_row + other + static + " Options: prefer A or prefer B\n"
-                      + second + note + " Reason: existing import guard failed\n"
+                      + second + note.split(" Reason:")[0] + " Reason: existing import guard failed\n"
                       + "terra\t-\t-\trejected\tWhitespace only\tNo effect\n")
     check(mmr("close")[0] == 0, "trace, choice and blocked need no commit or extra pass")
     check(len(mmr_tsv(run / "findings.tsv")) == 4, "nit stays out of findings")
@@ -2197,7 +2212,7 @@ def main():
     check("+four" in delta and "-three" in delta and "-one" not in delta, "delta covers only the last fix")
     reviewers(3, terra="finding")
     (rd(3) / "triage.tsv").write_text(
-        HEADER + "terra\tP1\ta.txt:1\trejected\tNot real\tCaller guards it: a.txt:1\n")
+        HEADER + "terra\tP1\ta.txt:1\trejected\tNot real\tGuarded: Caller guards it: a.txt:1\n")
     code, out = mmr("close")
     check(code == 0 and "Code converged" in out, "code converges on rejection")
 
