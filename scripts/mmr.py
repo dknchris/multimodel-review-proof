@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""State, gates, and the Codex and Freehand runners for the multimodel-review-proof skill.
+"""State, proof checks and Codex reviewer execution for the multimodel-review-proof skill.
 
 All run state lives on disk under ~/.claude/multimodel-review-proof/, outside every
 repo, so a compacted or restarted session can continue with `mmr.py status`.
@@ -20,19 +20,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-try:
-    import fcntl
-except ImportError:  # Windows: Freehand takes no lock there either.
-    fcntl = None
-
 SKILL_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 import proof_gate as gate
 RULES_FILE = SKILL_DIR / "assets" / "reviewer-rules.md"
 PICKER_JS = "assets/picker.js"
 SUMMARY_JS = "assets/summary.js"  # The reviewer summary shown when a review ends.
-PICKER_TITLE = ("Options for a new multi-model review: Reviewers with effort and fast mode for each, the runner of "
-                "the GPT reviewers where Freehand is available, and review length.")
+PICKER_TITLE = "Review options: reviewers, effort, GPT fast mode and review length."
 RUNS_HOME = Path(os.environ.get("MMRP_RUNS_HOME", Path.home() / ".claude" / "multimodel-review-proof"))
 
 MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna"}
@@ -51,11 +45,6 @@ MODEL_EFFORT = {"astra": "xhigh"}  # A reviewer whose own default effort differs
 # more Codex usage per pass.
 DEFAULT_SPEC = "terra:max astra:xhigh"
 CODEX = os.environ.get("MMR_CODEX_BIN", "codex")
-# GPT reviewers run through the Codex CLI or the Freehand CLI, one runner per run. Freehand is the default when it
-# is installed and signed in with ChatGPT. It has no sandbox, so its reviewers have full access to the machine.
-RUNNERS = ("freehand", "codex")
-RUNNER_NAME = {"freehand": "Freehand", "codex": "Codex"}
-FREEHAND_SIGNED_IN = "Signed in with ChatGPT"
 CAP_SECONDS = int(os.environ.get("MMR_CAP_SECONDS", "3600"))
 SILENCE_SECONDS = int(os.environ.get("MMR_SILENCE_SECONDS", "600"))
 TICK_SECONDS = int(os.environ.get("MMR_TICK_SECONDS", "60"))
@@ -332,170 +321,9 @@ def is_fast(s, who):
     return f if isinstance(f, bool) else who in f
 
 
-def runner(s):
-    """The CLI that runs a run's GPT reviewers. Runs saved before Freehand was an option used Codex. A run
-    that started without GPT reviewers has none yet: `replace` picks it when the first one joins."""
-    return s.get("runner") or "codex"
-
-
-def freehand_bin():
-    """The Freehand CLI's path, or None. MMR_FREEHAND_BIN names it for tests, and then nothing else is tried."""
-    named = os.environ.get("MMR_FREEHAND_BIN")
-    if named is not None:
-        return shutil.which(named)
-    local = Path.home() / ".local" / "bin" / "freehand"
-    return shutil.which("freehand") or (str(local) if local.is_file() else None)
-
-
-def freehand_state():
-    """(ready, why not). Ready means installed, signed in with ChatGPT, and set to the OpenAI Responses API,
-    so a reviewer never runs on API-key billing or another provider."""
-    exe = freehand_bin()
-    if not exe:
-        return False, "Freehand isn't installed"
-    try:
-        r = subprocess.run([exe, "status"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return False, "`freehand status` didn't answer"
-    if r.returncode or FREEHAND_SIGNED_IN not in r.stdout:
-        return False, "Freehand isn't signed in with ChatGPT"
-    if "Provider of new sessions: openai-responses" not in r.stdout:
-        return False, "Freehand's provider for new sessions isn't openai-responses"
-    return True, ""
-
-
-def freehand_home():
-    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
-
-
-def freehand_key(folder):
-    """The path Freehand files a trust answer under: The folder's git top level, or the folder itself."""
-    folder = Path(folder).resolve()
-    try:
-        r = subprocess.run(["git", *FREEHAND_GIT, "rev-parse", "--show-toplevel"], cwd=folder, capture_output=True,
-                           text=True, timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return str(folder)
-    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else str(folder)
-
-
-def worktrees(folder):
-    """The working trees git lists from a folder, resolved, the main one first."""
-    out = git(folder, *FREEHAND_GIT, "worktree", "list", "--porcelain", check=False, timeout=30)
-    return [Path(line[9:]).resolve() for line in out.splitlines() if line.startswith("worktree ")]
-
-
-def freehand_project_files(top):
-    """Whether the folder has what Freehand loads only in a trusted folder: AGENTS.md, CLAUDE.md or project skills."""
-    return (any((top / name).is_file() for name in ("AGENTS.md", "CLAUDE.md"))
-            or any(True for d in FREEHAND_SKILL_DIRS for _ in (top / d).glob("*/SKILL.md")))
-
-
-def freehand_settings(change=None):
-    """Freehand's settings. With `change`, it runs on them under Freehand's own settings lock, and they are
-    saved when it returns True. Raises OSError or ValueError when the file can't be used."""
-    home = freehand_home()
-    path = home / "config.json"
-
-    def read():
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        if not isinstance(data, dict):
-            raise ValueError("config.json isn't a JSON object")
-        return data
-    if not change:
-        return read()
-    with open(home / "config.lock", "a+") as lock:
-        if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            data = read()
-            if change(data):
-                tmp = home / f".config.json.{os.getpid()}.mmr.tmp"
-                tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-                os.replace(tmp, path)
-            return data
-        finally:
-            if fcntl:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-
-
-def freehand_filed(path):
-    """The folders this helper has marked as trusted in Freehand's settings."""
-    data = read_json(path) if path.is_file() else []
-    return [k for k in data if isinstance(k, str)] if isinstance(data, list) else []
-
-
-def freehand_trust(top, original=None):
-    """(state, folder it is about). Starting a Freehand review of a repository counts as trusting it: The owner
-    decided that for this skill. Freehand loads a project's AGENTS.md and skills only in a folder marked trusted
-    in its settings, and it files that answer under each git top level, so every review worktree has its own.
-    This marks the folder under review as trusted, under Freehand's own settings lock. A no the owner gave in
-    Freehand stays a no, for this folder or for the main folder of this worktree. An answer filed here is
-    removed again once its folder is gone.
-    States: none (nothing to load), trusted, added (just now), untrusted, unreadable."""
-    top = Path(top)
-    if not freehand_project_files(top):
-        return "none", ""
-    key, filed_file = freehand_key(top), RUNS_HOME / "freehand-trust.json"
-    listed = worktrees(top)
-    main = freehand_key(listed[0]) if listed and listed[0] != Path(key).resolve() else ""
-    parents = [main] if main else []
-    if original is not None:
-        # An isolated review copy must honor a decline on the checkout or its main repository.
-        parents.extend(freehand_key(p) for p in [original, *worktrees(original)[:1]])
-    state = []
-
-    def change(data):
-        before = data["projects"] if isinstance(data.get("projects"), dict) else {}
-        projects, filed = dict(before), freehand_filed(filed_file)
-        mine = key in filed and projects.get(key) == "trusted"  # An answer filed here, not the owner's.
-        kept = [k for k in filed if k != key]
-        for gone in [k for k in kept if not Path(k).exists()]:
-            kept.remove(gone)
-            if projects.get(gone) == "trusted":
-                del projects[gone]
-        if projects.get(key) in ("trusted", "untrusted") and not mine:
-            state.append((projects[key], key))
-        elif declined := next((p for p in parents if projects.get(p) == "untrusted"), None):
-            projects.pop(key, None)
-            state.append(("untrusted", declined))
-        else:
-            projects[key] = "trusted"
-            kept.append(key)
-            state.append(("trusted" if mine else "added", key))
-        if kept != filed:
-            write_json(filed_file, kept)
-        if projects == before:
-            return False
-        data["projects"] = projects
-        return True
-    try:
-        freehand_settings(change)
-    except (OSError, ValueError):
-        return "unreadable", key
-    return state[0]
-
-
-def spec_runner(text):
-    """The runner typed in the options, as runner:freehand or runner:codex, or None."""
-    found = re.findall(r"(?:^|[\s,])runner:([\w-]*)", (text or "").lower())
-    return found[-1].rstrip(".") if found else None
-
-
-def resolve_runner(typed):
-    """(runner, a line for the owner or ""). A typed runner is kept or refused. With none typed, Freehand runs
-    when it is ready, and Codex otherwise."""
-    if typed == "codex":
-        return "codex", ""
-    ready, why = freehand_state()
-    if typed == "freehand":
-        if not ready:
-            die(f"runner:freehand can't run: {why}. Tell the owner. Don't switch to Codex or to an API key on "
-                "your own: The owner signs in with `freehand login`, or picks runner:codex.")
-        return "freehand", ""
-    if ready:
-        return "freehand", ""
-    return "codex", (f"Runner: Codex, because {why}. Tell the owner in one line." if freehand_bin() else "")
+def require_codex():
+    if not shutil.which(CODEX):
+        die("Codex CLI not found. Install Codex or choose a Claude-only panel.")
 
 
 def default_effort(who):
@@ -514,9 +342,7 @@ def settings_line(s):
     c = caps(s)
     spare = max_rounds(s) - sum(c.values())
     return (f"Settings: Reviewers {', '.join(names)}; round limit {max_rounds(s)} "
-            f"(Code {c['code']}, Docs {c['docs']}, Final {c['final']}" + (f", Spare {spare})" if spare >= 0 else ")")
-            + (f"; GPT reviewers run on {RUNNER_NAME[runner(s)]}"
-               if s.get("runner") and any(r in MODELS for r in panel(s)) else ""))
+            f"(Code {c['code']}, Docs {c['docs']}, Final {c['final']}" + (f", Spare {spare})" if spare >= 0 else ")"))
 
 
 def write_json(path, data):
@@ -1091,9 +917,7 @@ def finish_attempt(rd, who, n, status, final_path, extra):
     for problem in problems[:5]:
         print(f"  {problem}")
     if extra.get("error"):
-        print(f"  {RUNNER_NAME[extra.get('runner', 'codex')]} said: {extra['error']}", flush=True)
-    for note in extra.get("notes") or []:
-        print(f"  {note} Tell the owner.", flush=True)
+        print(f"  Codex said: {extra['error']}", flush=True)
     return status
 
 
@@ -1123,10 +947,6 @@ def parse_spec(text):
             raise ValueError(f"{tok}: The Code phase is one full sweep and at most {CAPS['code'] - 1} rounds "
                              f"that check the fixes, with no option. Leave {name}:<n> out; "
                              f"spare:<{SPARE_RANGE[0]}-{SPARE_RANGE[1]}> still sets the spare rounds.")
-        if name == "runner":  # spec_runner reads its value.
-            if parts not in ([r] for r in RUNNERS):
-                raise ValueError(f"{tok}: Use runner:freehand or runner:codex.")
-            continue
         if name in size:
             lo, hi = SPARE_RANGE
             if len(parts) != 1 or not parts[0].isdigit() or not lo <= int(parts[0]) <= hi:
@@ -1157,14 +977,9 @@ def parse_spec(text):
     return reviewers, effort, fast, run_caps, sum(run_caps.values()) + size["spare"]
 
 
-def spec_text(reviewers, effort, fast, run_caps, limit, run_on=None):
+def spec_text(reviewers, effort, fast, run_caps, limit):
     return " ".join(r + f":{effort[r]}" + (":fast" if r in fast else "") for r in reviewers) + \
-        f" spare:{limit - sum(run_caps.values())}" + (f" runner:{run_on}" if run_on else "")
-
-
-def panel_runner(reviewers, typed):
-    """(runner or None, a line for the owner). A panel without GPT reviewers has no runner to choose."""
-    return resolve_runner(typed) if any(r in MODELS for r in reviewers) else (None, "")
+        f" spare:{limit - sum(run_caps.values())}"
 
 
 def cmd_options(a):
@@ -1172,12 +987,9 @@ def cmd_options(a):
         reviewers, effort, fast, run_caps, limit = parse_spec(a.spec)
     except ValueError as e:
         die(str(e))
-    run_on, note = panel_runner(reviewers, spec_runner(a.spec))
     print(settings_line({"reviewers": reviewers, "effort": effort, "fast": fast,
-                         "caps": run_caps, "max_rounds": limit, **({"runner": run_on} if run_on else {})}))
-    if note:
-        print(note)
-    print(f'Init: --spec "{spec_text(reviewers, effort, fast, run_caps, limit, run_on)}"')
+                         "caps": run_caps, "max_rounds": limit}))
+    print(f'Init: --spec "{spec_text(reviewers, effort, fast, run_caps, limit)}"')
 
 
 def asset_url(rel, js):
@@ -1219,10 +1031,8 @@ def widget_script(rel, what, mount, offline):
 
 def cmd_picker(a):
     how, body = widget_script(PICKER_JS, "picker", "mmr", a.offline)
-    # The picker offers the runner only where Freehand can run. Elsewhere it looks as it always did.
-    mark = ' data-freehand="1"' if freehand_state()[0] else ""
     head = (f'<h2 class="sr-only">{PICKER_TITLE}</h2>\n'
-            f'<div id="mmr"{mark} style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">'
+            f'<div id="mmr" style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">'
             'Loading the picker</div>\n')
     print(f"Picker: {how}")
     print("Widget code:")
@@ -1401,7 +1211,6 @@ def cmd_init(a):
             die(str(e))
     else:
         reviewers, effort, fast, run_caps, rounds = init_flags(a)
-    run_on, runner_note = panel_runner(reviewers, spec_runner(a.spec))
     branch = git(top, "symbolic-ref", "--short", "-q", "HEAD", check=False)
     base = a.base or find_base(top)
     if not git(top, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False):
@@ -1419,8 +1228,8 @@ def cmd_init(a):
         gate.outcomes(intent)
     except ValueError as error:
         die(f"Proof v4: {error}")
-    if run_on == "codex" and not shutil.which(CODEX):
-        die("Codex CLI not found.")
+    if any(r in MODELS for r in reviewers):
+        require_codex()
     if any(SENSITIVE_RE.search(Path(p).name) for p in dirty):
         die("Leave sensitive paths out with --leave-out. Nothing changed yet.\n"
             + "\n".join(p for p in dirty if SENSITIVE_RE.search(Path(p).name)), 5)
@@ -1467,7 +1276,7 @@ def cmd_init(a):
     save(run, {
         "repo": str(top), "branch": branch, "base": base, "base_commit": merge_base,
         "reviewers": reviewers, "fast": fast, "effort": effort, "max_rounds": rounds, "caps": run_caps,
-        "runner": run_on, "start_head": head, "started_at": now(), "rounds": 0,
+        "start_head": head, "started_at": now(), "rounds": 0,
         "created_branch": created, "snapshot_commit": snapshot, "left_out": left_out,
         "full_sweeps": min(FULL_SWEEPS, run_caps["code"]),
         "sweep_min_old": SWEEP_MIN_OLD, "codex_sweeps_from": CODEX_SWEEPS_FROM, "final_check": True,
@@ -1487,7 +1296,7 @@ def cmd_init(a):
             print(f"Check earlier conflicts separately in {run / 'follow-up.json'}.")
     print(f"Run: {run}\nBranch: {branch}\nBase: {base} at {merge_base[:12]}\n"
           f"{settings_line(read_json(run / 'run.json'))}\n"
-          + (runner_note + "\n" if runner_note else "") + "Next: mmr.py next --phase code")
+          "Next: mmr.py next --phase code")
 
 
 def read_tsv(path):
@@ -1898,24 +1707,6 @@ def cmd_next(a):
     s["open_round"] = n
     if phase in phases and phases[phase] == "pending":
         phases[phase] = "open"
-    trust_line = ""
-    if runner(s) == "freehand" and any(r in MODELS for r in panel(s)):
-        try:
-            trust, about = freehand_trust(source, top if source != top else None)
-        except Exception:  # Whatever goes wrong here, the round still opens.
-            trust, about = "unreadable", str(top)
-        told = "trusted" if trust == "added" else trust
-        if told != s.get("freehand_trust"):
-            trust_line = {
-                "added": f"Freehand: Marked {about} as trusted in Freehand's settings, so the GPT reviewers get "
-                         "the project's AGENTS.md and skills. Starting a Freehand review counts as trusting the "
-                         "repository.",
-                "untrusted": f"{FREEHAND_LEFT_OUT}{about} is marked as not trusted in Freehand. That answer is "
-                             "the owner's, and it stays.",
-                "unreadable": f"{FREEHAND_LEFT_OUT}Freehand's settings couldn't be read or saved, so the trust in "
-                              f"{about} wasn't checked. Tell the owner in one line.",
-            }.get(trust, "")
-        s["freehand_trust"] = told
     save(run, s)
     print(f"Round {n}: {phase} phase round {pr}, {scope} range {start[:12]}..{head[:12]}"
           + (f". {why}." if why else ""))
@@ -1926,8 +1717,6 @@ def cmd_next(a):
         print(f"Project constraints: {', '.join(constraints)}. The prompt tells the reviewers to read "
               f"{'them' if len(constraints) > 1 else 'it'}. Read {'them' if len(constraints) > 1 else 'it'} "
               "before triage (Fixer rules).")
-    if trust_line:
-        print(trust_line)
     if n >= max_rounds(s) or (phase in caps(s) and pr >= phase_cap(s, phase)
                               and not (phase == "docs" and docs_extra_fits(s, n))):
         print("Last allowed round: " + (
@@ -1957,7 +1746,7 @@ def cmd_next(a):
             continue
         mine = [pd.name for pd in pass_dirs(rd, who)] if names else []
         if who in MODELS and names:
-            print(f"GPT {who}: `mmr.py gpt --reviewer {who}` runs all {len(mine)} passes at once.")
+            print(f"GPT {who}: `mmr.py codex --reviewer {who}` runs all {len(mine)} passes at once.")
         if who in AGENT_MODEL:
             for name in mine or [None]:
                 if name:
@@ -1983,13 +1772,13 @@ def failure_message(log):
     return ""
 
 
-def run_watched(cmd, stdin, log, err, monitor, began, cwd=None, env=None):
+def run_watched(cmd, stdin, log, err, monitor, began):
     """Run one reviewer process to its end, with its output in `log` and `err`. It is stopped after
     SILENCE_SECONDS without output, or CAP_SECONDS after `began`. Returns (exit code, None, "timeout" or
     "stalled")."""
     status = None
-    with (open(stdin) if stdin else open(os.devnull)) as fin, open(log, "w") as out, open(err, "a") as errf:
-        proc = subprocess.Popen(cmd, stdin=fin, stdout=out, stderr=errf, start_new_session=True, cwd=cwd, env=env)
+    with open(stdin) as fin, open(log, "w") as out, open(err, "a") as errf:
+        proc = subprocess.Popen(cmd, stdin=fin, stdout=out, stderr=errf, start_new_session=True)
 
         def stop_child(*_):
             try:
@@ -2052,112 +1841,13 @@ def codex_pass(a, s, who, rd, attempt, final, began):
     return rc, status, error, {"thread_id": thread_id}
 
 
-# Freehand has no flag for the processing tier or for reasoning summaries, and no read-only mode. So each pass is
-# two messages in one session: A first one that only creates the session, then, once the session's own config.json
-# asks for summaries (and the priority tier for a fast reviewer), the review prompt. Summaries keep a long think
-# from looking like a silent reviewer. The stop between the two also shows which sign-in the session uses before
-# the repository's prompt is sent.
-FREEHAND_SETUP = "Reply with the single word OK and use no tools. Your task comes in the next message."
-FREEHAND_READ_ONLY = ("This review is read-only, and nothing on this machine enforces that for you: You have full "
-                      "access to it. Don't create, change, move or delete any file, in the repository or anywhere "
-                      "else. Don't commit or change git state. Run only commands that read.\n\n")
-FREEHAND_OK = ("done", "replied")
-# Freehand runs git this way in a folder nobody has trusted yet, so a repository's own config runs nothing.
-FREEHAND_GIT = ("-c", "core.fsmonitor=false")
-FREEHAND_SKILL_DIRS = (".agents/skills", ".freehand/skills")
-FREEHAND_LEFT_OUT = "Freehand leaves out the project's AGENTS.md and skills, because "
-
-
-def freehand_events(log):
-    """(session event, result event, the text after the last model call) of a Freehand event log."""
-    session, result, text = {}, {}, []
-    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        kind = e.get("type") if isinstance(e, dict) else None
-        if kind == "session":
-            session = e
-        elif kind == "result":
-            result = e
-        elif kind in ("model_call", "tool_start"):
-            text = []
-        elif kind == "text":
-            text.append(str(e.get("delta", "")))
-    return session, result, "".join(text)
-
-
-def freehand_failure(result, err):
-    """(status, what Freehand said) for a run that ended without an answer."""
-    said = str(result.get("summary") or "")
-    if result.get("status") == "stopped_usage_limit" or LIMIT_RE.search(said):
-        return "limit", said
-    tail = err.read_text(errors="replace").strip().splitlines()[-1:] if err.exists() else []
-    return "crash", (f"{result.get('status')}: {said}" if result else (tail or ["Freehand printed no result."])[0])
-
-
-def freehand_pass(a, s, who, rd, attempt, final, began):
-    """One Freehand attempt. Returns (exit code, status or None, error, meta fields). The meta field `stop`
-    means no rerun: The owner decides."""
-    stem = f"{who}.a{attempt}"
-    log, err, monitor = rd / f"{stem}.jsonl", rd / f"{stem}.err", rd / f"{stem}.monitor.log"
-    exe, effort = freehand_bin(), effort_for(s, who)
-    fast = is_fast(s, who) and not getattr(a, "standard_tier", False)
-    # No API key reaches Freehand, so a pass can only run on the ChatGPT sign-in.
-    env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-    rc, status = run_watched([exe, "-p", FREEHAND_SETUP, "--model", MODELS[who], "--effort", effort, "--json"],
-                             None, rd / f"{stem}.setup.jsonl", err, monitor, began, cwd=s["repo"], env=env)
-    session, result, _ = freehand_events(rd / f"{stem}.setup.jsonl")
-    extra = {"session_id": session.get("id", "")}
-    if status:
-        return rc, status, "", extra
-    config = Path(session.get("path") or rd) / "config.json"
-    if result.get("status") not in FREEHAND_OK or not config.is_file():
-        return rc, *freehand_failure(result, err), extra
-    cfg = read_json(config)
-    if cfg.get("auth") != "chatgpt" or cfg.get("model") != MODELS[who]:
-        return rc, "crash", (f"The session runs {cfg.get('model')} with sign-in '{cfg.get('auth')}', not "
-                             f"{MODELS[who]} on the ChatGPT sign-in, so the review prompt wasn't sent."), \
-            {**extra, "stop": True}
-    cfg["reasoning_summary"] = "auto"
-    if fast:
-        cfg["service_tier"] = "priority"
-        cfg["model_defaults"] = {**(cfg.get("model_defaults") or {}), "service_tier": "priority"}
-    write_json(config, cfg)
-    task = rd / f"{stem}.stdin.md"
-    task.write_text(FREEHAND_READ_ONLY + (rd / "prompt.md").read_text())
-    rc, status = run_watched([exe, "--resume", session["id"], "-p", "-", "--json"], task, log, err, monitor, began,
-                             cwd=s["repo"], env=env)
-    _, result, text = freehand_events(log)
-    cfg = read_json(config)
-    extra.update(service_tier=cfg.get("service_tier"), ran_effort=cfg.get("reasoning_effort"),
-                 usage=result.get("usage"))
-    extra["notes"] = [note for note in (
-        f"Freehand ran this pass at {cfg.get('reasoning_effort')} effort, not {effort}."
-        if cfg.get("reasoning_effort") != effort else "",
-        f"Freehand's session ended on the {cfg.get('service_tier')} tier, not priority."
-        if fast and cfg.get("service_tier") != "priority" else "") if note]
-    if status:
-        return rc, status, "", extra
-    if result.get("status") not in FREEHAND_OK:
-        return rc, *freehand_failure(result, err), extra
-    final.write_text((str(result.get("summary") or "") or text).strip() + "\n")
-    return rc, None, "", extra
-
-
 def cmd_codex(a):
     run, s = load(a.repo)
     n = s["open_round"] or die("No open round.")
     who = a.reviewer
     if who not in panel(s):
         die(f"{who} isn't a reviewer on this run.")
-    if runner(s) == "freehand":
-        ready, why = freehand_state()
-        if not ready:
-            die(f"{who} didn't start: {why}. Tell the owner, and don't switch to Codex or to an API key on your "
-                "own. The owner signs in with `freehand login`, or says to go on with Codex "
-                "(`mmr.py runner codex --reason <why>`).", 4)
+    require_codex()
     if part_names(round_dir(run, n)) and not a.slice:
         codex_all_slices(a, round_dir(run, n), who)
     rd = part_dir(round_dir(run, n), a.slice)
@@ -2174,17 +1864,11 @@ def cmd_codex(a):
         final = rd / f"{who}.a{attempt}.final.md"
         (rd / f"{who}.a{attempt}.pid").write_text(str(os.getpid()))
         began = time.monotonic()
-        one_pass = freehand_pass if runner(s) == "freehand" else codex_pass
-        rc, status, error, extra = one_pass(a, s, who, rd, attempt, final, began)
-        stop = extra.pop("stop", False)
+        rc, status, error, extra = codex_pass(a, s, who, rd, attempt, final, began)
         status = finish_attempt(rd, who, attempt, status, final, {
-            "model": MODELS[who], "effort": effort_for(s, who), "runner": runner(s), "exit_code": rc, **extra,
+            "model": MODELS[who], "effort": effort_for(s, who), "exit_code": rc, **extra,
             "seconds": round(time.monotonic() - began, 1), "ended_at": now(), **({"error": error[:400]} if error else {}),
         })
-        if stop:
-            print("Start nothing more for this reviewer: Tell the owner what Freehand said, and ask how to go on.",
-                  flush=True)
-            sys.exit(4)
         tries += 1
         row = garbled_in_a_row(attempts(rd, who))
         if status != "garbled" or row >= GARBLED_TRIES:
@@ -2194,7 +1878,7 @@ def cmd_codex(a):
 
 
 def codex_all_slices(a, rd, who):
-    """Run one Codex pass per slice of a split round, all at once. Each pass is a normal runner with
+    """Run one Codex pass per slice of a split round, all at once. Each pass has
     its own PID, logs and limits; reruns name their slice."""
     # Passes that never started, and those a usage limit stopped: The limit often hits many slices at once.
     todo = [pd.name for pd in pass_dirs(rd, who) if reviewer_status(pd, who) in ("not started", "limit")]
@@ -2216,8 +1900,8 @@ def codex_all_slices(a, rd, who):
 
 
 def cmd_monitor(a):
-    """Kept so a session that loaded an older SKILL.md doesn't fail. The runner watches itself now."""
-    print(f"FINISHED {a.reviewer}: No monitor is needed. `mmr.py gpt` enforces its own time limits, logs a "
+    """Kept so a session that loaded an older SKILL.md doesn't fail. The helper watches each pass."""
+    print(f"FINISHED {a.reviewer}: No monitor is needed. `mmr.py codex` enforces its own time limits, logs a "
           "reading a minute, and reports each pass when it exits.", flush=True)
 
 
@@ -2252,21 +1936,6 @@ def cmd_claude_result(a):
     sys.exit(0 if status == "ok" else 1)
 
 
-def repo_drift(s, rd):
-    """What changed in the repository during a round that a Freehand reviewer took part in: Freehand has no
-    read-only mode, so nothing but the prompt keeps a reviewer from editing."""
-    if not any(m.get("runner") == "freehand" for who in MODELS for pd in part_dirs(rd) for m in attempts(pd, who)):
-        return []
-    top, commit, out = Path(s["repo"]), read_json(rd / "round.json")["commit"], []
-    head = git(top, "rev-parse", "HEAD", check=False)
-    if head != commit:
-        out.append(f"HEAD moved from {commit[:12]} to {head[:12]}.")
-    paths = changed_paths(top, s.get("left_out", []))
-    if paths:
-        out.append(f"Changed or new: {', '.join(paths[:8])}" + (f" and {len(paths) - 8} more." if len(paths) > 8 else "."))
-    return out
-
-
 def cmd_barrier(a):
     run, s = load(a.repo)
     n = s["open_round"] or die("No open round.")
@@ -2285,13 +1954,6 @@ def cmd_barrier(a):
             source = review_source(run, s)
             check_source(source, s, read_json(rd / "round.json")["commit"])
             require_clean(source)
-        drift = [] if a.allow_changes else repo_drift(s, rd)
-        if drift:
-            print("Barrier not passed: The repository changed while reviewers with full access ran. "
-                  + " ".join(drift) + " Reviewers must not edit, so touch nothing: Tell the owner what changed "
-                  "and ask with buttons how to go on. Run the barrier again once the owner has put the "
-                  "repository back, or with --allow-changes if the owner says the changes are their own.")
-            sys.exit(7)
         if part_names(rd):
             write_answers(rd, panel(s))
             print(f"Answers: {rd / 'answers.md'} has every slice's answers, with findings at nearby lines "
@@ -3064,8 +2726,8 @@ def cmd_replace(a):
         reviewers, effort, fast, _, _ = parse_spec(a.with_)
     except ValueError as e:
         die(str(e))
-    if len(reviewers) != 1 or not a.with_.strip() or spec_runner(a.with_):
-        die("--with takes one reviewer, like sol:max or opus:xhigh. The run's runner changes with `mmr.py runner`.")
+    if len(reviewers) != 1 or not a.with_.strip():
+        die("--with takes one reviewer, like sol:max or opus:xhigh.")
     new = reviewers[0]
     if new in everyone(s):
         die(f"{new} is or was already a reviewer on this run.")
@@ -3073,6 +2735,8 @@ def cmd_replace(a):
     if n and old in panel(s) and all(answered(reviewer_status(pd, old)) for pd in pass_dirs(round_dir(run, n), old)):
         die(f"{old} has answered every pass of this round. Replace it once the round is closed.")
     rd = round_dir(run, n) if n else None
+    if new in MODELS:
+        require_codex()
     if rd and part_names(rd):
         # A split round names each reviewer's passes, so the new one gets exactly what the old one left.
         meta = read_json(rd / "round.json")
@@ -3081,46 +2745,22 @@ def cmd_replace(a):
     at = panel(s).index(old) + 1 if old in panel(s) else len(panel(s))
     s["reviewers"] = panel(s)[:at] + [new] + panel(s)[at:]
     s.setdefault("effort", {})[new] = effort[new]
-    note = ""
-    if new in MODELS and "runner" in s and not s["runner"]:
-        s["runner"], note = resolve_runner(None)  # The run's first GPT reviewer.
     if isinstance(s.get("fast"), list) and new in fast:
         s["fast"].append(new)
     if rd and part_names(rd):
         assign[new] = [pd.name for pd in todo]
         write_json(rd / "round.json", {**meta, "assign": assign})
     save(run, s)
-    print(f"{new} takes {old}'s place. The report says so.\n" + settings_line(s) + ("\n" + note if note else ""))
+    print(f"{new} takes {old}'s place. The report says so.\n" + settings_line(s))
     if not todo:
         return
     if new in MODELS:
-        print(f"Start it now: `mmr.py gpt --reviewer {new}`"
+        print(f"Start it now: `mmr.py codex --reviewer {new}`"
               + (f" runs its {len(todo)} passes of this round at once." if len(todo) > 1 else "."))
     for pd in todo if new in AGENT_MODEL else []:
         part = pd.name if pd != rd else None
         print(f"Claude Agent {new}{' ' + part if part else ''}: model {AGENT_MODEL[new]}, effort {effort[new]}, "
               f"prompt {pd / 'prompt.md'}, answer file {pd / (new + '.answer.md')}")
-
-
-def cmd_runner(a):
-    """Move the run's GPT reviewers to the other runner, on the owner's say: Freehand or its sign-in failed and
-    the owner chose Codex, or the other way round. Passes already answered stay as they are."""
-    run, s = load(a.repo)
-    old = runner(s)
-    if a.to == old:
-        die(f"This run's GPT reviewers already run on {RUNNER_NAME[old]}.")
-    if s["open_round"] and any(reviewer_status(pd, who) == "running" for who in panel(s) if who in MODELS
-                               for pd in pass_dirs(round_dir(run, s["open_round"]), who)):
-        die("A GPT reviewer is still running. Wait for it to end first.")
-    if a.to == "freehand":
-        resolve_runner("freehand")
-    elif not shutil.which(CODEX):
-        die("Codex CLI not found.")
-    s["runner"] = a.to
-    s.setdefault("runner_changes", []).append({"round": s["open_round"] or s["rounds"], "from": old, "to": a.to,
-                                               "reason": a.reason})
-    save(run, s)
-    print(f"GPT reviewers run on {RUNNER_NAME[a.to]} from now on. The report says so.\n" + settings_line(s))
 
 
 def changes_lines(s):
@@ -3428,10 +3068,6 @@ def cmd_report(a):
                 for f in quiet]
     if s.get("changes"):
         out += ["", "## Reviewers that left the review", ""] + changes_lines(s)
-    if s.get("runner_changes"):
-        out += ["", "## Runner changes", ""] + [
-            f"- Round {c['round']}: GPT reviewers moved from {RUNNER_NAME[c['from']]} to {RUNNER_NAME[c['to']]}. "
-            f"{c['reason']}" for c in s["runner_changes"]]
     skipped = skipped_lines(run)
     if skipped:
         out += ["", "## Reviewer passes a round went on without", ""] + skipped
@@ -3476,10 +3112,6 @@ def cmd_archive(a):
     s["finished"] = True
     save(run, s)
     print(f"Archived {len(ids) - failed} of {len(ids)} Codex chats.")
-    sessions = len({m["session_id"] for n in range(1, s["rounds"] + 1) for who in MODELS
-                    for pd in part_dirs(round_dir(run, n)) for m in attempts(pd, who) if m.get("session_id")})
-    if sessions:
-        print(f"{sessions} Freehand sessions stay in Freehand's own session list.")
     sys.exit(1 if failed else 0)
 
 
@@ -3590,8 +3222,7 @@ def main():
                    help="Go on after the owner rewrote the branch on purpose, such as a squash")
     c.set_defaults(fn=cmd_next)
     slice_help = "In a split round: the part (s1, s2, ..., cross or whole)"
-    # `gpt` runs a GPT reviewer on the run's runner, Freehand or Codex. `codex` is its older name.
-    for name, fn in (("gpt", cmd_codex), ("codex", cmd_codex), ("monitor", cmd_monitor)):
+    for name, fn in (("codex", cmd_codex), ("monitor", cmd_monitor)):
         c = sub.add_parser(name)
         c.add_argument("--reviewer", required=True, choices=list(MODELS))
         c.add_argument("--slice", help=slice_help + "; without it, every slice")
@@ -3650,17 +3281,10 @@ def main():
     c.add_argument("--with", dest="with_", required=True, help="The new reviewer, like sol:max or opus:xhigh")
     c.add_argument("--reason", required=True, help="Why, for the report")
     c.set_defaults(fn=cmd_replace)
-    c = sub.add_parser("runner", help="Move the run's GPT reviewers to the other runner, on the owner's say")
-    c.add_argument("to", choices=list(RUNNERS))
-    c.add_argument("--reason", required=True)
-    c.set_defaults(fn=cmd_runner)
     c = sub.add_parser("stop")
     c.add_argument("--reason", required=True)
     c.set_defaults(fn=cmd_stop)
     c = sub.add_parser("barrier")
-    c.add_argument("--allow-changes", action="store_true",
-                   help="Pass although the repository changed during a Freehand round. Only when the owner says "
-                        "the changes are their own")
     c.set_defaults(fn=cmd_barrier)
     for name, fn in (("status", cmd_status), ("report", cmd_report), ("archive", cmd_archive)):
         sub.add_parser(name).set_defaults(fn=fn)

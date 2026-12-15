@@ -10,11 +10,11 @@ This skill can run alongside [multimodel-review](https://github.com/dknchris/mul
 
 ![The picker with Terra at max effort, Astra at xhigh, standard speed and ten available rounds.](assets/picker.png)
 
-*Open the picker with `/multimodel-review-proof pick`. The runner choice appears when Freehand is available.*
+*Open the picker with `/multimodel-review-proof pick`.*
 
 ## Install
 
-You'll need Claude Code, Git and Python 3.9 or newer. The default GPT reviewers also need the Codex CLI or Freehand CLI with access to the selected models.
+You'll need Claude Code, Git and Python 3.9 or newer. Panels with GPT reviewers also need the Codex CLI with access to the selected models.
 
 ```bash
 mkdir -p ~/.claude/skills ~/.claude/agents
@@ -36,11 +36,11 @@ Open Claude Code in the repository you want to review. Check the working tree fi
 | Command | What happens |
 | --- | --- |
 | `/multimodel-review-proof` | Starts with GPT-6.1 Terra at max effort and GPT-6.3 Astra at xhigh |
-| `/multimodel-review-proof pick` | Lets you choose the reviewers, effort, speed, runner and spare rounds |
-| `/multimodel-review-proof astra:xhigh opus runner:codex` | Runs Astra through Codex alongside a fresh Claude Opus reviewer |
+| `/multimodel-review-proof pick` | Lets you choose the reviewers, effort, speed and spare rounds |
+| `/multimodel-review-proof astra:xhigh opus` | Runs Astra through Codex alongside a fresh Claude Opus reviewer |
 | `/multimodel-review-proof terra:max astra:xhigh spare:3` | Keeps the default panel and allows three spare rounds |
 
-### Reviewers and runners
+### Reviewers
 
 Write each reviewer as `name[:effort][:fast]`. Effort can be `low`, `medium`, `high`, `xhigh` or `max`. GPT fast mode is opt-in and uses more of your plan.
 
@@ -55,7 +55,7 @@ Write each reviewer as `name[:effort][:fast]`. Effort can be `low`, `medium`, `h
 | `sonnet` | Claude Sonnet 5.5 | xhigh |
 | `haiku` | Claude Haiku 5.5 | xhigh |
 
-**Choose `runner:codex` for a read-only sandbox.** By default the helper prefers Freehand when it is installed and signed in with ChatGPT, and uses Codex otherwise. Freehand reviewers have full access to the computer. They receive read-only instructions, and the helper checks the repository for changes before triage. A Freehand review marks the folder as trusted unless you previously declined trust.
+All GPT reviewers use the Codex CLI in a read-only sandbox with apps, plugins and delegation disabled. Each Claude reviewer runs as a separate Claude Code agent. A Claude-only panel works without Codex.
 
 ## What qualifies
 
@@ -92,7 +92,7 @@ The reviewer summary shows overlap and unique findings. Counts never determine w
 
 ![Sample reviewer summary comparing Astra, Terra and Opus across seven rounds.](assets/summary.png)
 
-*The screenshot uses sample data. See the [review rules](SKILL.md) and [runner guide](references/runner.md) for the exact workflow.*
+*The screenshot uses sample data. See the [review rules](SKILL.md) and [panel guide](references/panel.md) for the exact workflow.*
 
 ## Checking the fixes
 

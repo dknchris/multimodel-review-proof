@@ -3,14 +3,14 @@
 ## Settings
 
 - GPT options are `terra`, `astra`, `sol` and `luna`. Claude options are `opus`, `fable`, `sonnet` and `haiku`. Use the exact models resolved by the helper. Unspecified effort is xhigh for Astra and Claude, max for other GPTs. Options are low, medium, high, xhigh and max. Add `:fast` only to chosen GPT reviewers. Every rerun and retry keeps it, so never add `--standard-tier` on your own.
-- Run GPT reviewers with one CLI. Without a runner option the helper prefers Freehand with the existing ChatGPT sign-in and otherwise chooses Codex. It must never use a new sign-in automatically or substitute an API key. Announce any sign-in check first and tell the owner whether it worked. Honor any prior refusal of Freehand project trust. Forward all “Tell the owner” messages. Codex uses a read-only sandbox with apps, plugins and delegation off. Freehand relies on reviewer instructions for read-only behavior. Never edit either CLI's settings yourself.
+- Use `mmr codex --reviewer <name>` for each GPT reviewer. The helper uses Codex in a read-only sandbox with apps, plugins and delegation disabled. If Codex is unavailable, tell the owner and pause. Never change sign-in, substitute an API key or edit CLI settings. Forward all “Tell the owner” messages.
 - `spare:2` through `spare:6` add room for evidence and an extra docs check. GPT reviewers stop after 10 minutes of silence or 60 minutes total.
 
 ## Picker
 
 With `show_widget`, call `read_me` with modules `["interactive"]` once, then run `mmr picker`. Send everything after `Widget code:` unchanged as `widget_code` with title `multimodel_review_proof_options`. End the turn and wait. When the button sends “Start the review with <options>.”, parse only the option tokens and run `mmr options "<options>"` for this skill. If loading failed use `mmr picker --offline`.
 
-In a terminal use AskUserQuestion to choose reviewers (multi-select Terra, Astra, Opus, Fable or type others), GPT fast mode (none by default), effort (defaults, high, medium, or custom), and spare rounds. Convert to typed options, ignore fast choices for unselected reviewers, and check with `mmr options`. When Freehand is available offer Freehand (full access) and Codex (read-only). If the user changes runner, include their runner token and check options again.
+In a terminal use AskUserQuestion to choose reviewers (multi-select Terra, Astra, Opus, Fable or type others), GPT fast mode (none by default), effort (defaults, high, medium, or custom), and spare rounds. Convert to typed options, ignore fast choices for unselected reviewers, and check with `mmr options`.
 
 ## Reviewing with exclusions
 
@@ -43,9 +43,7 @@ Retry only missing or failed passes at the same commit, on the same speed tier a
 
 - Missing, `crash`, empty or `malformed` gets one rerun. `limit` does not spend the rerun. Tell the owner the reset time if supplied. Ask whether to wait or stop. Never retry before the reset or without direction if no time was supplied.
 - For `garbled`, the helper retries a garbled GPT pass twice by itself. For Claude use a fresh Agent and record the result each time, up to two retries. After the third garbled answer start nothing more. A second crash, third usage limit, timeout or stall also needs a decision.
-- Offer three choices with buttons. On an explicit choice use `mmr drop --reviewer <name> --reason "<reason>"`, `mmr replace --reviewer <name> --with <new-spec> --reason "<reason>"`, or `mmr stop --reason "<reason>"`. Start only missing replacement passes. An additional garbled retry needs explicit direction and `--after-garbled` on `gpt` or `claude-result`.
-- Exit 4 for a failed Freehand start means pause and explain. Offer retry after the owner restores their existing sign-in, an explicit switch with `mmr runner codex --reason "<reason>"`, or stop. No automatic switch. Never use Keychain.
-- Barrier exit 7 means the checkout changed. Touch nothing. Show what changed and ask whether to wait for restoration or stop. Use `mmr barrier --allow-changes` only if the owner confirms their own unrelated changes. Never treat a changed target as the original proof snapshot.
+- Offer three choices with buttons. On an explicit choice use `mmr drop --reviewer <name> --reason "<reason>"`, `mmr replace --reviewer <name> --with <new-spec> --reason "<reason>"`, or `mmr stop --reason "<reason>"`. Start only missing replacement passes. An additional garbled retry needs explicit direction and `--after-garbled` on `codex` or `claude-result`.
 - Run the barrier again after recovery. On stop, go to Done.
 
 ## History changes

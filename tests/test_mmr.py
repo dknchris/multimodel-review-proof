@@ -48,55 +48,6 @@ open(out, "w").write(answer)
 if mode == "late-crash":
     sys.exit(7)
 """
-FAKE_FREEHAND = r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-home = Path(os.environ["FAKE_FH_HOME"])
-mode = Path(os.environ["FAKE_FH_MODE"]).read_text().strip()
-args = sys.argv[1:]
-if args[:1] == ["status"]:
-    print("Not signed in." if mode == "signedout" else
-          "Signed in with ChatGPT as someone\nProvider of new sessions: openai-responses")
-    sys.exit(0)
-def emit(**e):
-    print(json.dumps(e), flush=True)
-if "--resume" in args:
-    sid = args[args.index("--resume") + 1]
-    d = home / "sessions" / sid
-    cfg = json.loads((d / "config.json").read_text())
-    (home / (cfg["model"] + ".seen.json")).write_text(json.dumps({
-        "tier": cfg.get("service_tier"), "summary": cfg.get("reasoning_summary"), "task": sys.stdin.read(),
-        "key": "OPENAI_API_KEY" in os.environ, "cwd": os.getcwd(), "args": args}))
-    emit(type="session", schema=1, id=sid, path=str(d), resumed=True)
-    emit(type="model_call", turn=2)
-    if mode == "limit":
-        emit(type="result", status="stopped_usage_limit", summary="Usage limit reached on your ChatGPT plan.")
-        sys.exit(1)
-    if mode == "context":
-        emit(type="result", status="context_full", summary="the context no longer fits the model's window")
-        sys.exit(0)
-    if mode == "edit":
-        Path("stray.txt").write_text("a reviewer wrote this\n")
-    answer = "[P1] a.txt:1 | Says two -> should say three | Change the word." if mode == "finding" else "NO BLOCKING ISSUES."
-    emit(type="text", delta="Looking at the diff first.")
-    emit(type="tool_start", name="bash", args={})
-    emit(type="tool_end", name="bash", result="")
-    emit(type="model_call", turn=3)
-    emit(type="text", delta=answer)
-    emit(type="result", status="replied", summary="" if mode == "nosummary" else answer, usage={"model_calls": 2})
-    sys.exit(0)
-model, effort = args[args.index("--model") + 1], args[args.index("--effort") + 1]
-(home / "sessions").mkdir(parents=True, exist_ok=True)
-sid = "s%d" % (len(list((home / "sessions").iterdir())) + 1)
-d = home / "sessions" / sid
-d.mkdir()
-(d / "config.json").write_text(json.dumps({
-    "auth": "api_key" if mode == "apikey" else "chatgpt", "model": model, "reasoning_effort": effort,
-    "service_tier": "default", "model_defaults": None}))
-emit(type="session", schema=1, id=sid, path=str(d), resumed=False)
-emit(type="text", delta="OK")
-emit(type="result", status="done", summary="OK")
-"""
 passed = 0
 
 
@@ -109,7 +60,7 @@ def check(cond, label):
 
 
 PREFLIGHT = ("preflight", "--mode", "temporary", "--target", "temporary repository",
-             "--writes", "isolated", "--protect", "fake runners and temporary home")
+             "--writes", "isolated", "--protect", "fake reviewers and temporary home")
 
 
 def exercise_proof(mmr, path, change="a.txt:1"):
@@ -1151,7 +1102,7 @@ def status_tests(tmp, env, intent):
     root = Path(MMR).resolve().parent.parent
 
 
-    skill = (root / "SKILL.md").read_text() + (root / "references" / "runner.md").read_text()
+    skill = (root / "SKILL.md").read_text() + (root / "references" / "panel.md").read_text()
     check("mmr monitor" not in skill and "Start no Monitor beside it" in skill and "mmr migrate" not in skill
           and "mmr reread" not in skill and "started before" not in skill,
           "the skill starts no monitor and has no steps for older runs")
@@ -1172,7 +1123,7 @@ def status_tests(tmp, env, intent):
 
 
 def wake_and_docs_tests(tmp, env, intent):
-    """The runner logs its own readings, a last-round docs fix gets one more Docs round from the spare
+    """The helper logs its own readings, a last-round docs fix gets one more Docs round from the spare
     rounds, and a triage row without a severity records no finding."""
     repo = tmp / "wake-docs"
     repo.mkdir()
@@ -1220,13 +1171,13 @@ def wake_and_docs_tests(tmp, env, intent):
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "wake-docs run")
     run = to_docs()
 
-    # The runner reports its own result and logs a reading each tick, so no monitor runs beside it.
+    # The helper reports its own result and logs a reading each tick, so no monitor runs beside it.
     modes.write_text("slow")
     code, out = mmr("codex", "--reviewer", "terra")
     readings = (run / "rounds" / "01" / "terra.a1.monitor.log").read_text().splitlines()
     check(code == 0 and "terra attempt 1: ok; 0 finding(s)." in out and len(readings) >= 1
           and all(" bytes=" in ln and " quiet=" in ln and " elapsed=" in ln for ln in readings),
-          "the runner reports its result and logs its own readings")
+          "the helper reports its result and logs its own readings")
     (run / "rounds" / "01" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     mmr("claude-result", "--seconds", "1")
     check("Code converged" in mmr("close")[1], "wake-docs Code converges")
@@ -1628,313 +1579,6 @@ def constraints_tests(tmp, env, intent):
           == ["docs/review-constraints.md"], "the round records the constraints doc")
 
 
-def freehand_tests(tmp, env, intent):
-    """GPT reviewers run through the Freehand CLI when it is installed and signed in with ChatGPT, or when the
-    owner names it. A fake Freehand stands in, so no test reaches the real one."""
-    repo = tmp / "freehand"
-    repo.mkdir()
-    home = tmp / "fh-home"
-    home.mkdir()
-    fake = tmp / "freehand-cli"
-    fake.write_text(FAKE_FREEHAND)
-    fake.chmod(0o755)
-    mode = tmp / "fh-mode"
-    mode.write_text("clean")
-    # No Codex CLI at all: A Freehand run doesn't need one.
-    fh = {**env, **GIT_ID, "MMR_FREEHAND_BIN": str(fake), "FAKE_FH_HOME": str(home), "FAKE_FH_MODE": str(mode),
-          "MMR_CODEX_BIN": str(tmp / "no-codex"), "OPENAI_API_KEY": "sk-not-for-freehand",
-          "FREEHAND_HOME": str(tmp / "fh-settings")}
-
-    def g(*args):
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=repo, capture_output=True)
-
-    def mmr(*args, e=None):
-        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), *args], capture_output=True,
-                           text=True, env=e or fh, timeout=90)
-        return r.returncode, r.stdout + r.stderr
-
-    def seen(model):
-        return json.loads((home / f"{model}.seen.json").read_text())
-
-    # The runner option, and the default.
-    code, out = mmr("options", "")
-    check(code == 0 and "; GPT reviewers run on Freehand" in out
-          and 'Init: --spec "terra:max astra:xhigh spare:2 runner:freehand"' in out,
-          "Freehand is the default when it is installed and signed in")
-    code, out = mmr("options", "terra runner:codex")
-    check(code == 0 and "GPT reviewers run on Codex" in out and "runner:codex" in out, "runner:codex is kept")
-    check(mmr("options", "terra runner:fast")[0] == 1 and "Use runner:freehand or runner:codex" in
-          mmr("options", "terra runner:fast")[1], "an unknown runner is refused")
-    code, out = mmr("options", "opus fable")
-    check(code == 0 and "GPT reviewers" not in out and "runner:" not in out, "a Claude-only panel has no runner")
-    mode.write_text("signedout")
-    code, out = mmr("options", "")
-    check(code == 0 and "GPT reviewers run on Codex" in out and "Runner: Codex, because Freehand isn't signed in "
-          "with ChatGPT. Tell the owner in one line." in out, "signed out: Codex, and the owner is told")
-    code, out = mmr("options", "runner:freehand")
-    check(code == 1 and "runner:freehand can't run: Freehand isn't signed in with ChatGPT" in out
-          and "Don't switch to Codex or to an API key on your own" in out, "a named Freehand that isn't ready is refused")
-    code, out = mmr("options", "", e=env)
-    check(code == 0 and "GPT reviewers run on Codex" in out and "Runner:" not in out,
-          "no Freehand on the machine: Codex, with nothing to tell")
-    code, out = mmr("options", "runner:freehand", e=env)
-    check(code == 1 and "Freehand isn't installed" in out, "a named Freehand that isn't installed is refused")
-    mode.write_text("clean")
-
-    (repo / "a.txt").write_text("one\n")
-    g("init", "-q", "-b", "main")
-    g("add", "-A")
-    g("commit", "-qm", "one")
-    g("checkout", "-qb", "feature")
-    (repo / "a.txt").write_text("two\n")
-    g("commit", "-qam", "two")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--spec",
-                    "terra:max:fast astra:xhigh spare:2 runner:freehand")
-    check(code == 0 and "GPT reviewers run on Freehand" in out, "a Freehand run starts without the Codex CLI")
-    run = latest_run(repo, fh)
-    check(json.loads((run / "run.json").read_text())["runner"] == "freehand", "the run records its runner")
-    check(mmr("next", "--phase", "code")[0] == 0, "Freehand round 1 opens")
-    rd = run / "rounds" / "01"
-
-    # A pass that can't start, and one on the wrong sign-in.
-    mode.write_text("signedout")
-    code, out = mmr("gpt", "--reviewer", "terra")
-    check(code == 4 and "terra didn't start: Freehand isn't signed in with ChatGPT" in out
-          and not list(rd.glob("terra.a*.meta.json")), "signed out mid-run: nothing starts and no attempt is used")
-    code, out = mmr("runner", "freehand", "--reason", "x")
-    check(code == 1 and "already run on Freehand" in out, "the runner command refuses the runner in use")
-    mode.write_text("apikey")
-    code, out = mmr("gpt", "--reviewer", "terra")
-    check(code == 4 and "terra attempt 1: crash" in out and "with sign-in 'api_key'" in out
-          and "the review prompt wasn't sent" in out and not (home / "gpt-6.1-terra.seen.json").exists(),
-          "a session on an API key never gets the review prompt")
-
-    # A fast pass: The session asks for the priority tier and reasoning summaries before the prompt goes in.
-    mode.write_text("nosummary")
-    code, out = mmr("gpt", "--reviewer", "terra")
-    meta = json.loads((rd / "terra.a2.meta.json").read_text())
-    got = seen("gpt-6.1-terra")
-    check(code == 0 and "terra attempt 2: ok" in out and meta["runner"] == "freehand" and meta["session_id"] == "s2"
-          and meta["service_tier"] == "priority" and "thread_id" not in meta, "a Freehand pass is recorded as one")
-    check(got["tier"] == "priority" and got["summary"] == "auto", "fast mode sets the session's tier before the prompt")
-    check(got["task"].startswith("This review is read-only") and "# Multi-model review round" in got["task"]
-          and "Make a.txt say two." in got["task"], "the prompt goes in with the read-only reminder")
-    check(got["key"] is False and Path(got["cwd"]).resolve() == repo.resolve()
-          and "--model" not in got["args"] and "--effort" not in got["args"],
-          "no API key reaches Freehand, it runs in the repo, and the resume names no model or effort")
-    check((rd / "terra.final.md").read_text().strip() == "NO BLOCKING ISSUES.",
-          "an empty summary falls back to the text after the last model call")
-
-    # A usage limit, an answer that isn't one, then a pass that edits the repo.
-    mode.write_text("limit")
-    code, out = mmr("gpt", "--reviewer", "astra")
-    check(code == 1 and "astra attempt 1: limit" in out and "Freehand said: Usage limit reached on your ChatGPT plan."
-          in out, "a Freehand usage limit is a limit, not a crash")
-    check(seen("gpt-6.3-astra")["tier"] == "default", "a standard reviewer keeps the session's own tier")
-    mode.write_text("context")
-    code, out = mmr("codex", "--reviewer", "astra")
-    check(code == 1 and "astra attempt 2: crash" in out and "Freehand said: context_full: the context no longer fits"
-          in out and not (rd / "astra.final.md").exists(), "a run that ends without a reply leaves no answer")
-    mode.write_text("edit")
-    code, out = mmr("gpt", "--reviewer", "astra")
-    check(code == 0 and "astra attempt 3: ok" in out, "astra answers on the third attempt")
-    code, out = mmr("barrier")
-    check(code == 7 and "The repository changed while reviewers with full access ran" in out
-          and "Changed or new: stray.txt." in out and "Barrier passed" not in out,
-          "the barrier stops when a Freehand reviewer left a file behind")
-    check(mmr("barrier", "--allow-changes")[0] == 0, "the owner can say the change is their own")
-    g("add", "-A")
-    g("commit", "-qm", "a reviewer committed")
-    code, out = mmr("barrier")
-    check(code == 7 and "HEAD moved from" in out, "a commit made during the round stops the barrier too")
-    g("reset", "-q", "--hard", "HEAD~1")
-    code, out = mmr("barrier")
-    check(code == 0 and "Barrier passed" in out, "the barrier passes once the repo is back")
-
-    # The owner moves the run to Codex, and the report says so.
-    check(mmr("replace", "--reviewer", "astra", "--with", "sol runner:codex", "--reason", "x")[0] == 1,
-          "replace takes no runner")
-    code, out = mmr("runner", "codex", "--reason", "Freehand kept failing")
-    check(code == 1 and "Codex CLI not found" in out, "a move to Codex needs the Codex CLI")
-    code, out = mmr("runner", "codex", "--reason", "Freehand kept failing", e={**fh, "MMR_CODEX_BIN": env["MMR_CODEX_BIN"]})
-    check(code == 0 and "GPT reviewers run on Codex from now on" in out
-          and json.loads((run / "run.json").read_text())["runner"] == "codex", "the owner can move the run to Codex")
-    report = mmr("report")[1]
-    check("## Runner changes\n\n- Round 1: GPT reviewers moved from Freehand to Codex. Freehand kept failing" in report
-          and "GPT reviewers run on Codex" in report, "the report lists the runner change")
-    code, out = mmr("archive")
-    check(code == 0 and "Archived 0 of 0 Codex chats." in out and "5 Freehand sessions stay in Freehand's own "
-          "session list." in out, "archive leaves Freehand sessions alone")
-
-    # The picker offers the runner only where Freehand can run.
-    js = (Path(MMR).parent.parent / "assets" / "picker.js").read_text()
-    check('data-freehand="1"' in mmr("picker", "--offline")[1] and "data-freehand" not in
-          mmr("picker", "--offline", e=env)[1].split("<script>")[0], "the picker is told when Freehand is ready")
-    mode.write_text("signedout")
-    check("data-freehand" not in mmr("picker", "--offline")[1].split("<script>")[0], "signed out: no runner row")
-    mode.write_text("clean")
-    mod = load_module()
-    check(re.findall(r"\['(\w+)','\w+','[^']+'\]", js.split("var RU=")[1].split(";")[0]) == list(mod.RUNNERS)
-          and "(gpt()?' runner:'+RN:'')" in js and "RN=FH?'freehand':'codex'" in js,
-          "the picker offers the helper's runners, Freehand first, and sends the one picked")
-
-    # A run that starts with Claude reviewers only picks its runner when the first GPT reviewer joins.
-    check(mmr("init", "--new", "--base", "main", "--intent-file", str(intent), "--spec", "opus fable")[0] == 0,
-          "a Claude-only run starts")
-    claude_run = latest_run(repo, fh)
-    check(json.loads((claude_run / "run.json").read_text())["runner"] is None, "it has no runner yet")
-    code, out = mmr("replace", "--reviewer", "fable", "--with", "terra", "--reason", "The owner wants a GPT reviewer")
-    check(code == 0 and "GPT reviewers run on Freehand" in out
-          and json.loads((claude_run / "run.json").read_text())["runner"] == "freehand",
-          "the first GPT reviewer to join gets the default runner")
-
-    # A run saved before the runner option runs on Codex.
-    check(mod.runner({}) == "codex" and "GPT reviewers" not in mod.settings_line(
-        {"reviewers": ["terra"], "effort": {"terra": "max"}, "fast": [], "caps": mod.CAPS, "max_rounds": 26}),
-        "a run without a runner is a Codex run")
-    check(mod.spec_runner("terra:max runner:codex, astra Runner:Freehand.") == "freehand"
-          and mod.spec_runner("terra astra") is None, "the last runner typed wins")
-
-
-def freehand_trust_tests(tmp, env, intent):
-    """Freehand loads a project's AGENTS.md and skills only in a folder marked trusted in its settings, one answer
-    per git top level. Starting a Freehand review marks the folder under review as trusted, and nothing else."""
-    main = tmp / "trust-main"
-    main.mkdir()
-    fh_home = tmp / "trust-fh-home"
-    fh_home.mkdir()
-    settings = fh_home / "config.json"
-    fake = tmp / "trust-freehand-cli"
-    fake.write_text(FAKE_FREEHAND)
-    fake.chmod(0o755)
-    mode = tmp / "trust-fh-mode"
-    mode.write_text("clean")
-    fh = {**env, **GIT_ID, "MMR_FREEHAND_BIN": str(fake), "FAKE_FH_HOME": str(tmp / "trust-fh-sessions"),
-          "FAKE_FH_MODE": str(mode), "MMR_CODEX_BIN": str(tmp / "no-codex"), "FREEHAND_HOME": str(fh_home)}
-
-    def g(*args, cwd=main):
-        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=cwd,
-                           capture_output=True, text=True)
-        return r.stdout.strip()
-
-    def mmr(repo, *args, e=None):
-        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), *args], capture_output=True,
-                           text=True, env=e or fh, timeout=90)
-        return r.returncode, r.stdout + r.stderr
-
-    def projects():
-        return json.loads(settings.read_text()).get("projects")
-
-    def worktree(name):
-        wt = tmp / f"trust-{name}"
-        g("worktree", "add", "-q", str(wt), "-b", name)
-        (wt / "a.txt").write_text(f"{name}\n")
-        g("commit", "-qam", name, cwd=wt)
-        return wt
-
-    (main / "a.txt").write_text("one\n")
-    (main / "AGENTS.md").write_text("Project rules.\n")
-    g("init", "-q", "-b", "main")
-    g("add", "-A")
-    g("commit", "-qm", "one")
-    settings.write_text(json.dumps({"model": "gpt-x", "notify": True}))
-    mod = load_module()
-    filed_file = tmp / "runs" / "freehand-trust.json"
-    old_home, old_runs = os.environ.get("FREEHAND_HOME"), mod.RUNS_HOME
-    os.environ["FREEHAND_HOME"], mod.RUNS_HOME = str(fh_home), tmp / "runs"
-    try:
-        main_key = mod.freehand_key(main)
-        a = worktree("wt-a")
-        a_key = mod.freehand_key(a)
-        check(main_key != a_key and a_key == str(a.resolve()), "a worktree has its own trust key in Freehand")
-
-        # A Freehand review marks its own folder as trusted, says so once, and keeps the other settings.
-        check(mmr(a, "init", "--base", "main", "--intent-file", str(intent), "--spec",
-                  "terra:max runner:freehand")[0] == 0, "a Freehand run starts in a worktree")
-        code, out = mmr(a, "next", "--phase", "code")
-        run_a = latest_run(a, fh)
-        check(code == 0 and f"Freehand: Marked {a_key} as trusted in Freehand's settings" in out
-              and "Tell the owner" not in out and projects() == {a_key: "trusted"}
-              and json.loads(settings.read_text())["model"] == "gpt-x" and json.loads(settings.read_text())["notify"]
-              and json.loads(filed_file.read_text()) == [a_key]
-              and json.loads((run_a / "run.json").read_text())["freehand_trust"] == "trusted",
-              "a Freehand round marks the folder under review as trusted, and only that folder")
-        check(settings.read_text().endswith("\n") and '\n "model"' in settings.read_text(),
-              "the settings file keeps Freehand's own layout")
-        check(mod.freehand_trust(a) == ("trusted", a_key) and projects() == {a_key: "trusted"}
-              and json.loads(filed_file.read_text()) == [a_key], "a second look changes nothing")
-
-        # The main folder itself, reviewed without a worktree.
-        check(mod.freehand_trust(main) == ("added", main_key) and projects()[main_key] == "trusted",
-              "a review in the main folder marks the main folder")
-
-        # A folder with nothing to load is left alone.
-        plain = tmp / "trust-plain"
-        plain.mkdir()
-        (plain / "a.txt").write_text("x\n")
-        g("init", "-q", "-b", "main", cwd=plain)
-        before = settings.read_text()
-        check(mod.freehand_trust(plain) == ("none", "") and settings.read_text() == before,
-              "a folder with no AGENTS.md or project skills isn't marked")
-        (plain / ".agents" / "skills" / "x").mkdir(parents=True)
-        (plain / ".agents" / "skills" / "x" / "SKILL.md").write_text("---\nname: x\n---\n")
-        check(mod.freehand_trust(plain)[0] == "added", "project skills count as something to load")
-
-        # A no the owner gave in Freehand stays a no: for the folder, and for its main folder.
-        settings.write_text(json.dumps({"projects": {a_key: "untrusted"}}))
-        check(mod.freehand_trust(a) == ("untrusted", a_key) and projects() == {a_key: "untrusted"},
-              "the owner's no for the folder stays")
-        settings.write_text(json.dumps({"projects": {main_key: "untrusted", a_key: "trusted"}}))
-        filed_file.write_text(json.dumps([a_key]))
-        check(mod.freehand_trust(a) == ("untrusted", main_key) and projects() == {main_key: "untrusted"}
-              and json.loads(filed_file.read_text()) == [],
-              "the owner's no for the main folder covers its worktrees, and an answer filed here goes")
-        settings.write_text(json.dumps({"projects": {main_key: "untrusted", a_key: "trusted"}}))
-        check(mod.freehand_trust(a) == ("trusted", a_key) and projects()[a_key] == "trusted"
-              and json.loads(filed_file.read_text()) == [], "the owner's own yes for a worktree stays")
-
-        # An answer filed here is removed once its folder is gone. The owner's own answers are not.
-        gone_key = str(tmp / "trust-owner-gone")
-        settings.write_text(json.dumps({"projects": {gone_key: "trusted"}}))
-        b = worktree("wt-b")
-        b_key = mod.freehand_key(b)
-        check(mod.freehand_trust(b) == ("added", b_key), "a second worktree is marked")
-        g("worktree", "remove", "--force", str(b))
-        c = worktree("wt-c")
-        c_key = mod.freehand_key(c)
-        mmr(c, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max runner:freehand")
-        code, out = mmr(c, "next", "--phase", "code")
-        check(code == 0 and f"Freehand: Marked {c_key} as trusted" in out
-              and projects() == {gone_key: "trusted", c_key: "trusted"}
-              and json.loads(filed_file.read_text()) == [c_key],
-              "the answer of a removed worktree goes, and the owner's own answers stay")
-
-        # A Codex run never touches Freehand's settings.
-        d = worktree("wt-d")
-        codex = {**env, **GIT_ID, "FREEHAND_HOME": str(fh_home)}
-        mmr(d, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max", e=codex)
-        code, out = mmr(d, "next", "--phase", "code", e=codex)
-        check(code == 0 and "Freehand" not in out and mod.freehand_key(d) not in projects(),
-              "a Codex run leaves Freehand's trust alone")
-
-        # Settings that can't be read are never written over, and the round still opens.
-        settings.write_text("{not json")
-        check(mod.freehand_trust(d) == ("unreadable", mod.freehand_key(d)) and settings.read_text() == "{not json",
-              "unreadable settings are left as they are")
-        e = worktree("wt-e")
-        mmr(e, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max runner:freehand")
-        code, out = mmr(e, "next", "--phase", "code")
-        check(code == 0 and "Round 1:" in out and "Freehand's settings couldn't be read or saved" in out
-              and "Tell the owner in one line." in out and settings.read_text() == "{not json",
-              "a round opens with unreadable settings, and the owner is told")
-    finally:
-        mod.RUNS_HOME = old_runs
-        if old_home is None:
-            os.environ.pop("FREEHAND_HOME", None)
-        else:
-            os.environ["FREEHAND_HOME"] = old_home
-
-
 def legacy_findings_tests(tmp, env, intent):
     """A findings.tsv saved before the age column gains it at the next close; old rows read as undated."""
     repo = tmp / "legacy"
@@ -2034,7 +1678,7 @@ def picker_tests(tmp):
 
     def picker(folder, *args):
         r = subprocess.run([sys.executable, str(folder / "scripts" / "mmr.py"), "picker", *args],
-                           capture_output=True, text=True, timeout=60, env={**os.environ, "MMR_FREEHAND_BIN": ""})
+                           capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout
 
     skill = tmp / "picker-skill"
@@ -2085,9 +1729,7 @@ def main():
     modes = tmp / "modes"
     modes.write_text("")
     env = {**os.environ, "MMR_CODEX_BIN": str(fake), "FAKE_MODE_FILE": str(modes),
-           "MMR_TICK_SECONDS": "1", "MMR_QUIET_SECONDS": "2", "MMRP_RUNS_HOME": str(tmp / "runs"),
-           # No test reaches the Freehand CLI of this machine: The runner tests name a fake one.
-           "MMR_FREEHAND_BIN": str(tmp / "no-freehand"), "FREEHAND_HOME": str(tmp / "no-freehand-home")}
+           "MMR_TICK_SECONDS": "1", "MMR_QUIET_SECONDS": "2", "MMRP_RUNS_HOME": str(tmp / "runs")}
 
     def sh(*cmd):
         subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
@@ -2131,8 +1773,6 @@ def main():
     review_fix_tests(tmp, env, intent)
     constraints_tests(tmp, env, intent)
     real_bug_tests(tmp, env, intent)
-    freehand_tests(tmp, env, intent)
-    freehand_trust_tests(tmp, env, intent)
     legacy_findings_tests(tmp, env, intent)
 
     sh("git", "init", "-q", "-b", "main")
@@ -2350,10 +1990,10 @@ def main():
 
     modes.write_text("hang")
     code, out = mmr("codex", "--reviewer", "terra", extra={"MMR_CAP_SECONDS": "6"})
-    check(code == 1 and "terra attempt 1: timeout" in out, "the runner stops a pass at the time cap and says so")
+    check(code == 1 and "terra attempt 1: timeout" in out, "the helper stops a pass at the time cap and says so")
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 4 and "hung" in out, "no rerun after timeout")
-    check(len((rd(1) / "terra.a1.monitor.log").read_text().splitlines()) >= 3, "the runner logged its readings")
+    check(len((rd(1) / "terra.a1.monitor.log").read_text().splitlines()) >= 3, "the helper logged its readings")
 
     # A silent reviewer is stopped at the silence limit, well before the total cap.
     mmr("stop", "--reason", "Next scenario.")
@@ -2458,7 +2098,7 @@ def main():
         code, out = mmr("replace", "--reviewer", "terra", "--with", bad, "--reason", "Garbled")
         check(code == 1 and why in out, f"replace refuses: {bad}")
     code, out = mmr("replace", "--reviewer", "terra", "--with", "sol:high", "--reason", "Garbled")
-    check(code == 0 and "sol takes terra's place" in out and "Start it now: `mmr.py gpt --reviewer sol`" in out
+    check(code == 0 and "sol takes terra's place" in out and "Start it now: `mmr.py codex --reviewer sol`" in out
           and "sol (high, standard)" in out, "replace puts another model in and says how to start it")
     code, out = mmr("codex", "--reviewer", "sol")
     check(code == 0 and "sol attempt 1: ok; 1 finding" in out, "the new reviewer takes the unanswered pass")
@@ -2645,7 +2285,7 @@ def main():
         code, out = mmr("options", spec)
         check(code == 1 and "Init:" not in out, f"options refused: {spec!r}")
     code, out = mmr("options", "terra:fast opus")
-    check('Init: --spec "terra:max:fast opus:xhigh spare:2 runner:codex"' in out, "options print the init spec")
+    check('Init: --spec "terra:max:fast opus:xhigh spare:2"' in out, "options print the init spec")
     code, out = mmr("options", "rounds:12")
     check(code == 1 and "one full sweep and at most 3 rounds" in out and "spare:<2-6>" in out,
           "rounds: and code: say the Code phase has no option")

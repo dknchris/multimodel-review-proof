@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from test_mmr import FAKE, FAKE_FREEHAND, GIT_ID, HEADER, MMR, load_module, mmr_tsv
+from test_mmr import FAKE, GIT_ID, HEADER, MMR, load_module, mmr_tsv
 
 CLEAN = "NO BLOCKING ISSUES."
 GOOD = "import sys, defaults\nprint(', '.join(sys.argv[1:defaults.limit+1]))\n"
@@ -35,10 +35,7 @@ class ReviewSafety(unittest.TestCase):
         self.env = {**GIT_ID, "PATH": os.environ["PATH"], "HOME": str(self.root), "TMPDIR": str(self.root),
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                     "PYTHONDONTWRITEBYTECODE": "1", "MMRP_RUNS_HOME": str(self.root / "runs"),
-                    "MMR_CODEX_BIN": str(self.root / "codex"), "MMR_FREEHAND_BIN": str(self.root / "freehand"),
-                    "FAKE_MODE_FILE": str(self.root / "mode"), "FREEHAND_HOME": str(self.root / "fh"),
-                    "FAKE_FH_MODE": str(self.root / "mode"), "FAKE_FH_HOME": str(self.root / "fh")}
-        (self.root / "fh").mkdir()
+                    "MMR_CODEX_BIN": str(self.root / "codex"), "FAKE_MODE_FILE": str(self.root / "mode")}
         (self.root / "mode").write_text("clean")
         self.git("init", "-q", "-b", "main")
         self.put("labels.py", GOOD)
@@ -388,19 +385,56 @@ class ReviewSafety(unittest.TestCase):
         self.mmr("close")
         self.assertEqual(self.git("status", "--porcelain"), "M defaults.py")
 
-    def test_isolated_runners(self):
-        for exe, body in [("codex", FAKE), ("freehand", FAKE_FREEHAND)]:
-            self.put(exe, body, self.root)
-            (self.root / exe).chmod(0o755)
+    def install_fake_codex(self):
+        self.put("codex", FAKE, self.root)
+        (self.root / "codex").chmod(0o755)
+
+    def test_isolated_codex_reviewers(self):
+        self.install_fake_codex()
         self.put("labels.py", BAD)
         self.put("defaults.py", "limit=1\n")
-        self.start("--leave-out", "defaults.py", spec="terra astra runner:codex")
-        self.mmr("gpt", "--reviewer", "terra")
-        self.assertIn("-C " + str(self.source), (self.root / "mode.args").read_text())
-        self.mmr("runner", "freehand", "--reason", "fixture")
-        self.mmr("gpt", "--reviewer", "astra")
-        seen = json.loads((self.root / "fh" / "gpt-6.3-astra.seen.json").read_text())
-        self.assertEqual(Path(seen["cwd"]).resolve(), self.source.resolve())
+        self.start("--leave-out", "defaults.py", spec="terra astra:fast sol luna", legacy=False)
+        self.assertNotIn("runner", self.state())
+        for who, model in [("terra", "gpt-6.1-terra"), ("astra", "gpt-6.3-astra"),
+                           ("sol", "gpt-6.2-sol"), ("luna", "gpt-6-luna")]:
+            self.mmr("codex", "--reviewer", who)
+            args = (self.root / "mode.args").read_text()
+            self.assertIn("-C " + str(self.source), args)
+            self.assertIn("-s read-only", args)
+            self.assertIn("-m " + model, args)
+            self.assertIn('model_reasoning_effort="xhigh"' if who == "astra"
+                          else 'model_reasoning_effort="max"', args)
+            self.assertEqual("service_tier" in args, who == "astra")
+            self.assertNotIn("runner", json.loads((self.rd / f"{who}.a1.meta.json").read_text()))
+        self.mmr("barrier")
+        self.mmr("close")
+
+    def test_no_backend_selection(self):
+        for option in ["runner:codex", "runner:freehand"]:
+            self.assertIn("Unknown reviewer", self.mmr("options", "astra " + option, fails=True))
+        self.mmr("runner", "codex", "--reason", "fixture", fails=True)
+        self.assertNotIn("runner:", self.mmr("options", "astra opus"))
+        self.assertNotIn("runner:", self.mmr("picker", "--offline"))
+
+    def test_missing_codex_preserves_wip_and_panel(self):
+        self.put("labels.py", BAD)
+        head = self.git("rev-parse", "HEAD")
+        status = self.git("status", "--porcelain")
+        failure = self.mmr("init", "--base", "main", "--intent-file", str(self.intent),
+                           "--spec", "astra opus", fails=True)
+        self.assertIn("Codex CLI not found", failure)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), status)
+        self.start(legacy=False)
+        state = self.state()
+        swap = ("replace", "--reviewer", "sonnet", "--with", "astra", "--reason", "fixture")
+        self.assertIn("Codex CLI not found", self.mmr(*swap, fails=True))
+        self.assertEqual(self.state(), state)
+        self.install_fake_codex()
+        self.assertIn("mmr.py codex --reviewer astra", self.mmr(*swap))
+        self.mmr("codex", "--reviewer", "astra")
+        self.put("opus.answer.md", CLEAN, self.rd)
+        self.mmr("claude-result", "--reviewer", "opus", "--seconds", "1")
         self.mmr("barrier")
         self.mmr("close")
 
