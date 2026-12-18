@@ -36,13 +36,17 @@ Open Claude Code in the repository you want to review. Check the working tree fi
 | Command | What happens |
 | --- | --- |
 | `/multimodel-review-proof` | Starts with GPT-6.1 Terra at max effort and GPT-6.3 Astra at xhigh |
+| `/multimodel-review-proof fast` | Starts the same two reviewers on the priority tier without opening the picker |
+| `/multimodel-review-proof astra opus fast spare:4` | Requests priority for Astra, keeps Opus unchanged and allows four spare rounds |
+| `/multimodel-review-proof terra astra:fast` | Runs Terra at standard speed and requests priority for Astra |
 | `/multimodel-review-proof pick` | Lets you choose the reviewers, effort, speed and spare rounds |
+| `/multimodel-review-proof pick fast` | Opens the picker with the individual GPT fast switches on |
 | `/multimodel-review-proof astra:xhigh opus` | Runs Astra through Codex alongside a fresh Claude Opus reviewer |
 | `/multimodel-review-proof terra:max astra:xhigh spare:3` | Keeps the default panel and allows three spare rounds |
 
 ### Reviewers
 
-Write each reviewer as `name[:effort][:fast]`. Effort can be `low`, `medium`, `high`, `xhigh` or `max`. GPT fast mode is opt-in and uses more of your plan.
+Write each reviewer as `name[:effort][:fast]`. Effort can be `low`, `medium`, `high`, `xhigh` or `max`. Standard speed is the default. Use `fast` anywhere in the command for every selected GPT reviewer, or add `:fast` to individual GPT names. Fast mode requests Codex priority and uses more of your plan. It leaves reasoning effort and Claude reviewers unchanged. The review remembers these choices across rounds, retries and resumes.
 
 | Reviewer | Model | Default effort |
 | --- | --- | --- |
@@ -108,6 +112,8 @@ python3 tests/test_review_safety.py
 python3 tests/test_contracts.py
 python3 tests/test_v4.py
 ```
+
+For an optional visual regression check, run `node tests/picker.cjs` with Playwright and Chromium installed. It opens the picker offline, checks the Rounds divider and narrow layouts, and submits individual speed choices to the same parser used by the slash command.
 
 ## License
 

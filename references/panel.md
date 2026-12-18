@@ -2,15 +2,18 @@
 
 ## Settings
 
-- GPT options are `terra`, `astra`, `sol` and `luna`. Claude options are `opus`, `fable`, `sonnet` and `haiku`. Use the exact models resolved by the helper. Unspecified effort is xhigh for Astra and Claude, max for other GPTs. Options are low, medium, high, xhigh and max. Add `:fast` only to chosen GPT reviewers. Every rerun and retry keeps it, so never add `--standard-tier` on your own.
+- GPT options are `terra`, `astra`, `sol` and `luna`. Claude options are `opus`, `fable`, `sonnet` and `haiku`. Use the exact models resolved by the helper. Unspecified effort is xhigh for Astra and Claude, max for other GPTs. Options are low, medium, high, xhigh and max.
+- For a direct start, pass the typed options to `mmr options`. A standalone `fast` anywhere requests Codex priority for all GPTs on the chosen panel, including the default pair if no names are given. `astra:fast terra` requests priority only for Astra. Claude reviewers keep their settings. Use the printed `Init:` spec unchanged. On resume, use each reviewer's saved speed tier. Every rerun and retry keeps it, so never add `--standard-tier` on your own.
 - Use `mmr codex --reviewer <name>` for each GPT reviewer. The helper uses Codex in a read-only sandbox with apps, plugins and delegation disabled. If Codex is unavailable, tell the owner and pause. Never change sign-in, substitute an API key or edit CLI settings. Forward all “Tell the owner” messages.
 - `spare:2` through `spare:6` add room for evidence and an extra docs check. GPT reviewers stop after 10 minutes of silence or 60 minutes total.
 
 ## Picker
 
+Only show the picker when explicitly requested. For `pick fast` or `fast pick` (also `picker`), add `--fast` to the picker command, including an offline retry. This starts the individual GPT switches on. Honor each final switch when the user submits. Never append `fast` to the submitted options.
+
 With `show_widget`, call `read_me` with modules `["interactive"]` once, then run `mmr picker`. Send everything after `Widget code:` unchanged as `widget_code` with title `multimodel_review_proof_options`. End the turn and wait. When the button sends “Start the review with <options>.”, parse only the option tokens and run `mmr options "<options>"` for this skill. If loading failed use `mmr picker --offline`.
 
-In a terminal use AskUserQuestion to choose reviewers (multi-select Terra, Astra, Opus, Fable or type others), GPT fast mode (none by default), effort (defaults, high, medium, or custom), and spare rounds. Convert to typed options, ignore fast choices for unselected reviewers, and check with `mmr options`.
+In a terminal use AskUserQuestion to choose reviewers (multi-select Terra, Astra, Opus, Fable or type others), GPT fast mode (off by default, on for each GPT with `pick fast`), effort (defaults, high, medium, or custom), and spare rounds. Convert to typed options, ignore fast choices for unselected reviewers, and check with `mmr options`.
 
 ## Reviewing with exclusions
 

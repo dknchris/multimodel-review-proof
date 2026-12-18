@@ -1685,6 +1685,9 @@ def picker_tests(tmp):
     skill_at(skill)
     code, out = picker(skill)
     check(code == 0 and "Picker: Inline" in out and js.decode() in out, "picker outside git is sent inline")
+    check('data-fast="true"' not in out, "the plain picker starts at standard speed")
+    check('id="mmr" data-fast="true"' in picker(skill, "--offline", "--fast")[1],
+          "an explicit fast picker initializes the individual switches offline")
     g(skill, "init", "-q", "-b", "main")
     g(skill, "add", "-A")
     g(skill, "commit", "-qm", "one")
@@ -1697,6 +1700,9 @@ def picker_tests(tmp):
     widget = out.split("Widget code:\n", 1)[-1]
     check(code == 0 and f"cdn.jsdelivr.net/gh/o/r@{sha}/assets/picker.js'" in out and sri in out,
           "pushed picker loads from the CDN at its commit, checksum pinned")
+    code, fast_widget = picker(skill, "--fast")
+    check(code == 0 and fast_widget == out.replace('id="mmr"', 'id="mmr" data-fast="true"'),
+          "the fast picker uses the same pinned script and changes only the initial selection")
     check(widget.startswith('<h2 class="sr-only">') and len(widget) < 1500 and "offline picker" in widget,
           "the loader is small and offers the offline picker")
     check("Inline, because --offline" in picker(skill, "--offline")[1], "--offline sends it inline")
@@ -2263,6 +2269,13 @@ def main():
 
     # Typed options: name[:effort][:fast], fast only when asked, rounds optional.
     cases = {
+        "fast": 'Init: --spec "terra:max:fast astra:xhigh:fast spare:2"',
+        "fast spare:4": 'Init: --spec "terra:max:fast astra:xhigh:fast spare:4"',
+        "astra fast": 'Init: --spec "astra:xhigh:fast spare:2"',
+        "sol:high, FAST, opus, luna:low spare:6.": 'Init: --spec "sol:high:fast opus:xhigh luna:low:fast spare:6"',
+        "terra:fast astra opus fast": 'Init: --spec "terra:max:fast astra:xhigh:fast opus:xhigh spare:2"',
+        "terra:fast astra": 'Init: --spec "terra:max:fast astra:xhigh spare:2"',
+        "opus sonnet fast": 'Init: --spec "opus:xhigh sonnet:xhigh spare:2"',
         "terra:max:fast opus:xhigh spare:2": "Reviewers terra (max, fast), opus (xhigh); round limit 10 "
                                                      "(Code 4, Docs 2, Final 2, Spare 2)",
         "terra:fast opus": "Reviewers terra (max, fast), opus (xhigh); round limit 10",
@@ -2281,7 +2294,8 @@ def main():
         code, out = mmr("options", spec)
         check(code == 0 and want in out, f"options parse: {spec!r}")
     for spec in ("terra:maxx", "opus:fast", "fable:fast", "opus claude", "terra terra", "rounds:12", "code:4", "code:20", "code", "spare:1", "spare:7", "venus",
-                 "terra:max:high", "terra:fast:fast", "terra:", "pick terra"):
+                 "terra:max:high", "terra:fast:fast", "terra:", "pick terra", "fast fast", "fast:off",
+                 "fast:terra", "fast opus:fast", "fast spare:7", "fast runner:codex"):
         code, out = mmr("options", spec)
         check(code == 1 and "Init:" not in out, f"options refused: {spec!r}")
     code, out = mmr("options", "terra:fast opus")

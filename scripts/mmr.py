@@ -934,15 +934,21 @@ def find_base(top):
 
 
 def parse_spec(text):
-    """Read typed options like "terra:max:fast opus:xhigh spare:2". Fast only when :fast is given.
+    """Read typed options. A standalone fast covers every selected GPT, :fast just one.
     Returns the reviewers, their effort, the fast ones, the phase caps and the round limit."""
     reviewers, effort, fast, size = [], {}, [], {"spare": SPARE}
+    all_fast = False
     for tok in re.split(r"[\s,]+", (text or "").strip().rstrip(".").lower()):
         if not tok:
             continue
+        if tok == "fast":
+            if all_fast:
+                raise ValueError("fast is listed twice. Use it once for all GPT reviewers.")
+            all_fast = True
+            continue
         name, *parts = tok.split(":")
         if name in ("pick", "picker"):
-            raise ValueError(f"{tok}: Use it alone to open the picker, like /multimodel-review-proof pick.")
+            raise ValueError(f"{tok}: Open the picker with /multimodel-review-proof pick or pick fast.")
         if name in ("rounds", "code"):
             raise ValueError(f"{tok}: The Code phase is one full sweep and at most {CAPS['code'] - 1} rounds "
                              f"that check the fixes, with no option. Leave {name}:<n> out; "
@@ -973,6 +979,9 @@ def parse_spec(text):
                                  f"Effort is {', '.join(EFFORTS)}; GPT models also take fast.")
     if not reviewers:
         reviewers, effort, fast, _, _ = parse_spec(DEFAULT_SPEC)
+    # Resolve after the panel is known. Save the same per-reviewer settings as the picker.
+    if all_fast:
+        fast = [who for who in reviewers if who in MODELS]
     run_caps = dict(CAPS)
     return reviewers, effort, fast, run_caps, sum(run_caps.values()) + size["spare"]
 
@@ -1031,8 +1040,9 @@ def widget_script(rel, what, mount, offline):
 
 def cmd_picker(a):
     how, body = widget_script(PICKER_JS, "picker", "mmr", a.offline)
+    speed = ' data-fast="true"' if a.fast else ""
     head = (f'<h2 class="sr-only">{PICKER_TITLE}</h2>\n'
-            f'<div id="mmr" style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">'
+            f'<div id="mmr"{speed} style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">'
             'Loading the picker</div>\n')
     print(f"Picker: {how}")
     print("Widget code:")
@@ -3200,16 +3210,17 @@ def main():
     c.add_argument("--effort", help="Per-reviewer effort, such as terra=max,opus=high")
     c.add_argument("--reviewers", help="Comma-separated reviewers. Default: the default panel")
     c.add_argument("--max-rounds", type=int, default=HARD_STOP)
-    c.add_argument("--spec", help='Typed options, such as "terra:max:fast astra:xhigh spare:2"; replaces the flags above')
+    c.add_argument("--spec", help='Typed options, such as "fast" or "terra:max:fast astra:xhigh spare:2"; replaces the flags above')
     c.set_defaults(fn=cmd_init)
     c = sub.add_parser("options")
-    c.add_argument("spec", nargs="?", default="")
+    c.add_argument("spec", nargs="?", default="", help="Use fast for all selected GPT reviewers or :fast on one GPT")
     c.set_defaults(fn=cmd_options)
     c = sub.add_parser("summary", help="The reviewer summary shown when a review ends, as widget code")
     c.add_argument("--winner", help="The reviewer to mark as the winner, when the fixer overrules the rule")
     c.add_argument("--offline", action="store_true", help="Send the summary inline instead of loading it from the CDN")
     c.set_defaults(fn=cmd_summary)
     c = sub.add_parser("picker")
+    c.add_argument("--fast", action="store_true", help="Start with the individual GPT fast switches on")
     c.add_argument("--offline", action="store_true", help="Send the picker inline instead of loading it from the CDN")
     c.set_defaults(fn=cmd_picker)
     c = sub.add_parser("next")

@@ -389,6 +389,39 @@ class ReviewSafety(unittest.TestCase):
         self.put("codex", FAKE, self.root)
         (self.root / "codex").chmod(0o755)
 
+    def test_fast_shortcut_survives_normalization_and_retry(self):
+        self.install_fake_codex()
+        self.put("labels.py", BAD)
+        spec = self.mmr("options", "fast").split('Init: --spec "')[1].split('"')[0]
+        self.start(spec=spec, legacy=False)
+        self.assertEqual(self.state()["fast"], ["terra", "astra"])
+        self.assertEqual(self.state()["effort"], {"terra": "max", "astra": "xhigh"})
+        self.put("mode", "limit clean clean", self.root)
+        for who, failure in [("terra", True), ("terra", False), ("astra", False)]:
+            self.mmr("codex", "--reviewer", who, fails=failure)
+            args = (self.root / "mode.args").read_text()
+            self.assertEqual(args.count('service_tier="priority"'), 1)
+            self.assertIn('model_reasoning_effort="' + self.state()["effort"][who] + '"', args)
+            self.assertIn("astra (xhigh, fast)", self.mmr("status"))
+        self.mmr("barrier")
+        self.mmr("close")
+        self.assertIn("terra (max, standard), astra (xhigh, standard)", self.mmr("options", ""))
+
+    def test_fast_in_mixed_panel(self):
+        self.install_fake_codex()
+        self.put("labels.py", BAD)
+        self.start(spec="opus:medium fast sol:high luna spare:4", legacy=False)
+        self.assertEqual(self.state()["fast"], ["sol", "luna"])
+        self.assertEqual(self.state()["max_rounds"], 12)
+        self.assertIn("opus (medium)", self.mmr("status"))
+        for who in ("sol", "luna"):
+            self.mmr("codex", "--reviewer", who)
+            self.assertIn('service_tier="priority"', (self.root / "mode.args").read_text())
+        self.put("opus.answer.md", CLEAN, self.rd)
+        self.mmr("claude-result", "--reviewer", "opus", "--seconds", "1")
+        self.mmr("barrier")
+        self.mmr("close")
+
     def test_isolated_codex_reviewers(self):
         self.install_fake_codex()
         self.put("labels.py", BAD)
